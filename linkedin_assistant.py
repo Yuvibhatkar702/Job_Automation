@@ -696,57 +696,112 @@ def solve_linkedin_easy_apply(page, profile):
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHROMIUM_DATA_DIR = os.path.join(BASE_DIR, "linkedin_data")
 APPLIED_JOBS_FILE = os.path.join(BASE_DIR, "linkedin_applied.json")
+SKIPPED_JOBS_FILE = os.path.join(BASE_DIR, "linkedin_skipped.json")
 FAILED_JOBS_FILE = os.path.join(BASE_DIR, "linkedin_failed.json")
 REPORT_FILE = os.path.join(BASE_DIR, "linkedin_final_report.md")
 
 # Dynamic Candidate Profile
 MCANDIDATE_PROFILE = get_candidate_profile_prompt()
+RESUME_PATH = os.path.join(BASE_DIR, "resume.pdf")
 
-RESUME_PATH = "Resume.pdf" # Make sure this exists or user uploads manually
+LINKEDIN_SEARCH_QUERIES = [
+    "https://www.linkedin.com/jobs/search/?keywords=software%20developer&location=India&f_AL=true&f_E=1%2C2&f_TPR=r604800&sortBy=DD",
+    "https://www.linkedin.com/jobs/search/?keywords=full%20stack%20developer%20MERN&location=India&f_AL=true&f_E=1%2C2&f_TPR=r604800&sortBy=DD",
+    "https://www.linkedin.com/jobs/search/?keywords=react%20frontend%20developer&location=India&f_AL=true&f_E=1%2C2&f_TPR=r604800&sortBy=DD",
+    "https://www.linkedin.com/jobs/search/?keywords=backend%20node%20python%20java%20developer&location=India&f_AL=true&f_E=1%2C2&f_TPR=r604800&sortBy=DD",
+]
 
 # Helpers
-def human_delay(min_sec=1.0, max_sec=3.0):
+def human_delay(min_sec=1.0, max_sec=2.5):
     time.sleep(random.uniform(min_sec, max_sec))
 
 def save_json(filepath, data):
-    with open(filepath, "w") as f:
-        json.dump(data, f, indent=4)
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
+
+def ensure_linkedin_logged_in(page):
+    """Zero-wait if logged in; pauses only if LinkedIn authwall/login page is shown."""
+    try:
+        curr = (page.url or "").lower()
+        if "/login" in curr or "authwall" in curr or "/uas/" in curr:
+            print("\n[!] LinkedIn login required. Waiting up to 60s (auto-resumes once logged in)...")
+            for sec in range(60, 0, -1):
+                curr = (page.url or "").lower()
+                if "/login" not in curr and "authwall" not in curr and "/uas/" not in curr:
+                    print("\n[✓] LinkedIn login detected! Continuing automatically...")
+                    return
+                print(f"Waiting for login... {sec}s remaining.", end="\r")
+                time.sleep(1)
+    except Exception:
+        pass
 
 applied_jobs = []
 if os.path.exists(APPLIED_JOBS_FILE):
-    with open(APPLIED_JOBS_FILE, "r") as f:
+    with open(APPLIED_JOBS_FILE, "r", encoding="utf-8") as f:
         try:
             applied_jobs = json.load(f)
         except:
             pass
 
+skipped_jobs = []
+if os.path.exists(SKIPPED_JOBS_FILE):
+    with open(SKIPPED_JOBS_FILE, "r", encoding="utf-8") as f:
+        try:
+            skipped_jobs = json.load(f)
+        except:
+            pass
+
 failed_jobs = []
 if os.path.exists(FAILED_JOBS_FILE):
-    with open(FAILED_JOBS_FILE, "r") as f:
+    with open(FAILED_JOBS_FILE, "r", encoding="utf-8") as f:
         try:
             failed_jobs = json.load(f)
-            # DO NOT add failed jobs to applied_urls, we want to retry them!
         except:
             pass
 
 applied_urls = set()
 for job in applied_jobs:
     if job.get("url"):
-        applied_urls.add(job["url"])
+        applied_urls.add(job["url"].split("?")[0])
     if job.get("id"):
-        applied_urls.add(job["id"])
+        applied_urls.add(str(job["id"]))
+
+skipped_urls = set()
+for job in skipped_jobs:
+    if job.get("url"):
+        skipped_urls.add(job["url"].split("?")[0])
+    if job.get("id"):
+        skipped_urls.add(str(job["id"]))
+
+def record_skipped(card_id, clean_url, title, reason):
+    if card_id:
+        skipped_urls.add(str(card_id))
+    if clean_url:
+        skipped_urls.add(clean_url.split("?")[0])
+    skipped_jobs.append({"id": card_id, "url": clean_url, "title": title, "reason": reason})
+    save_json(SKIPPED_JOBS_FILE, skipped_jobs)
 
 def run_linkedin():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Run without actually clicking submit.")
     parser.add_argument("--target", type=int, default=999999, help="Target number of applications to submit.")
-    parser.add_argument("--unlimited", action="store_true", default=True, help="Run continuously without stopping.")
+    parser.add_argument("--max-cycles", type=int, default=0, help="Number of full query cycles to run (0 = infinite).")
     args = parser.parse_args()
 
-    while True:
+    max_cycles = getattr(args, "max_cycles", 0)
+    target_applications = getattr(args, "target", 999999)
+    applications_done = 0
+    cycle = 0
+
+    while applications_done < target_applications:
+        cycle += 1
+        if max_cycles > 0 and cycle > max_cycles:
+            print(f"\n[✓] Completed {max_cycles} full cycle(s) on LinkedIn.")
+            break
+
         try:
             with sync_playwright() as p:
-                print("Launching Google Chrome...")
+                print("Launching Google Chrome (LinkedIn Zero-Interaction Mode)...")
                 context = p.chromium.launch_persistent_context(
                     CHROMIUM_DATA_DIR,
                     channel="chrome",
@@ -755,439 +810,332 @@ def run_linkedin():
                     args=["--start-maximized", "--disable-blink-features=AutomationControlled"]
                 )
                 page = context.pages[0] if context.pages else context.new_page()
-                
-                # Step 1: Wait for user to set filters manually
-                print("\n=======================================================")
-                print("1. Please apply any filters you want (Location, Experience, etc).")
-                print("2. Wait for the page to load your filtered jobs.")
-                print("3. Press ENTER in this terminal when you are ready!")
-                print("=======================================================\n")
-                
-                # Navigate to the base search URL with Easy Apply and Fresher filters
-                base_search_url = "https://www.linkedin.com/jobs/search/?keywords=software%20developer&f_AL=true&f_E=1%2C2&sortBy=DD"
-                page.goto(base_search_url)
-                
-                print("\n>>> You have 60 seconds to log in and set your filters in the browser window! <<<")
-                for i in range(60, 0, -1):
-                    print(f"Waiting... {i} seconds remaining.", end="\r")
-                    time.sleep(1)
-                print("\n\nTime's up! Proceeding with the search results currently on screen...\n")
-                
-                search_url = page.url
-                # If user navigated or kept page, preserve &f_AL=true so Easy Apply is active
-                if "f_AL=true" not in search_url and ("jobs/search" in search_url or "jobs/search-results" in search_url):
-                    sep = "&" if "?" in search_url else "?"
-                    search_url = f"{search_url}{sep}f_AL=true"
-                    print(f"[+] Re-enforcing Easy Apply filter: {search_url}")
-                    page.goto(search_url)
-                    page.wait_for_timeout(3000)
-                    
-                print(f"\n[+] Starting automated application loop on: {search_url}")
-                
-                target_applications = getattr(args, 'target', 999999)
-                applications_done = 0
-                
-                # Keywords for filtering
-                tech_keywords = [
-                    "software", "developer", "engineer", "full stack", "mern", "react", 
-                    "frontend", "backend", "node", "java", "python", "sde-1", "application"
-                ]
-                
+
                 anti_keywords = [
-                    "senior", "lead", "principal", "manager", "architect", 
-                    "sales", "marketing", "bpo", "support", "sr", "sr.", "head", "director", "vp"
+                    "senior", "lead", "principal", "manager", "architect",
+                    "sales", "marketing", "bpo", "support", "sr ", "sr.", "head", "director", "vp", "staff"
                 ]
-                
-                empty_page_count = 0
                 visited_urls = set()
+                first_nav = True
 
-                # Determine starting page from current browser URL
-                parsed_init = urlparse(page.url)
-                qs_init = parse_qs(parsed_init.query)
-                initial_start = int(qs_init.get('start', [0])[0]) if qs_init.get('start') else 0
-                current_page = (initial_start // 25) + 1
-                
-                while applications_done < target_applications:
-                    print(f"\n=======================================================")
-                    print(f"📄 SCANNING PAGE {current_page} ({applications_done}/{target_applications} applied)")
-                    print(f"=======================================================")
-                    
-                    # Hide LinkedIn messaging overlay to avoid click interception
+                print(f"\n{'='*65}\n  💼 LINKEDIN CYCLE {cycle} (Easy Apply | 0-2 Yrs | Last 7 Days | India)\n{'='*65}")
+
+                for q_idx, search_url in enumerate(LINKEDIN_SEARCH_QUERIES):
+                    if applications_done >= target_applications:
+                        break
+
+                    print(f"\n[+] Query {q_idx+1}/{len(LINKEDIN_SEARCH_QUERIES)}: {search_url}")
                     try:
-                        page.evaluate("""() => {
-                            const msg = document.querySelector('.msg-overlay-container, #msg-overlay, .msg-overlay-bubble-header');
-                            if (msg) msg.style.display = 'none';
-                        }""")
-                    except:
-                        pass
+                        page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+                    except Exception as e:
+                        print(f"  [!] Navigation note: {e}")
+                    page.wait_for_timeout(3000)
 
-                    # Step 1: Scroll left list container progressively to load all 25 jobs on current page
-                    print("  Loading all job cards on current page...")
-                    for _ in range(4):
+                    if first_nav:
+                        ensure_linkedin_logged_in(page)
+                        first_nav = False
+
+                    current_page = 1
+                    empty_page_count = 0
+
+                    while applications_done < target_applications and current_page <= 5:
+                        print(f"\n=======================================================")
+                        print(f"📄 SCANNING PAGE {current_page} ({applications_done} applied this run)")
+                        print(f"=======================================================")
+
                         try:
                             page.evaluate("""() => {
-                                const list = document.querySelector('.jobs-search-results-list, .jobs-search-results-display, .scaffold-layout__list, main');
-                                if (list) list.scrollTop += 1200;
+                                const msg = document.querySelector('.msg-overlay-container, #msg-overlay, .msg-overlay-bubble-header');
+                                if (msg) msg.style.display = 'none';
                             }""")
                         except:
                             pass
-                        page.wait_for_timeout(1000)
 
-                    # Scroll back to the top so cards are evaluated in clean sequence
-                    try:
-                        page.evaluate("""() => {
-                            const list = document.querySelector('.jobs-search-results-list, .jobs-search-results-display, .scaffold-layout__list, main');
-                            if (list) list.scrollTop = 0;
-                        }""")
-                    except:
-                        pass
-                    page.wait_for_timeout(1000)
-                    
-                    # Step 2: Query job cards
-                    dom_cards = page.query_selector_all(
-                        "li.scaffold-layout__list-item, "
-                        "li.jobs-search-results__list-item, "
-                        "div[data-job-id], "
-                        "div.job-card-container, "
-                        "div.jobs-search-results-list__list-item"
-                    )
-                    
-                    job_cards = []
-                    seen_card_ids = set()
-                    
-                    if dom_cards:
-                        for c in dom_cards:
+                        for _ in range(3):
                             try:
-                                c_id = c.get_attribute("data-job-id") or c.get_attribute("data-occurs-id") or ""
-                                link_el = c.query_selector("a[href*='/jobs/view/'], a.job-card-container__link, a.job-card-list__title")
-                                href = link_el.get_attribute("href") if link_el else ""
-                                if not c_id and href:
+                                page.evaluate("""() => {
+                                    const list = document.querySelector('.jobs-search-results-list, .jobs-search-results-display, .scaffold-layout__list, main');
+                                    if (list) list.scrollTop += 1200;
+                                }""")
+                            except:
+                                pass
+                            page.wait_for_timeout(800)
+
+                        try:
+                            page.evaluate("""() => {
+                                const list = document.querySelector('.jobs-search-results-list, .jobs-search-results-display, .scaffold-layout__list, main');
+                                if (list) list.scrollTop = 0;
+                            }""")
+                        except:
+                            pass
+                        page.wait_for_timeout(800)
+
+                        dom_cards = page.query_selector_all(
+                            "li.scaffold-layout__list-item, "
+                            "li.jobs-search-results__list-item, "
+                            "div[data-job-id], "
+                            "div.job-card-container, "
+                            "div.jobs-search-results-list__list-item"
+                        )
+
+                        job_cards = []
+                        seen_card_ids = set()
+                        if dom_cards:
+                            for c in dom_cards:
+                                try:
+                                    c_id = c.get_attribute("data-job-id") or c.get_attribute("data-occurs-id") or ""
+                                    link_el = c.query_selector("a[href*='/jobs/view/'], a.job-card-container__link, a.job-card-list__title")
+                                    href = link_el.get_attribute("href") if link_el else ""
+                                    if not c_id and href:
+                                        import re
+                                        m = re.search(r'/jobs/view/(\d+)', href) or re.search(r'currentJobId=(\d+)', href)
+                                        if m:
+                                            c_id = m.group(1)
+
+                                    title_el = c.query_selector("a.job-card-list__title, a.job-card-container__link, strong, .artdeco-entity-lockup__title, span[aria-hidden='true']")
+                                    title = title_el.inner_text().strip() if title_el else ""
+
+                                    dedup_key = c_id if c_id else (href.split('?')[0] if href else title)
+                                    if dedup_key and dedup_key in seen_card_ids:
+                                        continue
+                                    if dedup_key:
+                                        seen_card_ids.add(dedup_key)
+
+                                    job_cards.append({
+                                        "card": c,
+                                        "card_id": c_id,
+                                        "href": href,
+                                        "title": title
+                                    })
+                                except Exception:
+                                    continue
+
+                        if not job_cards:
+                            link_cards = page.query_selector_all("a.job-card-container__link, a.job-card-list__title, a[href*='/jobs/view/']")
+                            for lc in link_cards:
+                                try:
+                                    href = lc.get_attribute("href") or ""
+                                    title = lc.inner_text().strip()
                                     import re
                                     m = re.search(r'/jobs/view/(\d+)', href) or re.search(r'currentJobId=(\d+)', href)
-                                    if m:
-                                        c_id = m.group(1)
-                                
-                                title_el = c.query_selector("a.job-card-list__title, a.job-card-container__link, strong, .artdeco-entity-lockup__title, span[aria-hidden='true']")
-                                title = title_el.inner_text().strip() if title_el else ""
-                                
-                                dedup_key = c_id if c_id else (href.split('?')[0] if href else title)
-                                if dedup_key and dedup_key in seen_card_ids:
-                                    continue
-                                if dedup_key:
-                                    seen_card_ids.add(dedup_key)
-                                    
-                                job_cards.append({
-                                    "card": c,
-                                    "card_id": c_id,
-                                    "href": href,
-                                    "title": title
-                                })
-                            except Exception:
-                                continue
-
-                    # Fallback if no container cards matched
-                    if not job_cards:
-                        link_cards = page.query_selector_all("a.job-card-container__link, a.job-card-list__title, a[href*='/jobs/view/']")
-                        for lc in link_cards:
-                            try:
-                                href = lc.get_attribute("href") or ""
-                                title = lc.inner_text().strip()
-                                import re
-                                m = re.search(r'/jobs/view/(\d+)', href) or re.search(r'currentJobId=(\d+)', href)
-                                c_id = m.group(1) if m else ""
-                                dedup_key = c_id if c_id else href.split('?')[0]
-                                if dedup_key and dedup_key in seen_card_ids:
-                                    continue
-                                if dedup_key:
-                                    seen_card_ids.add(dedup_key)
-                                job_cards.append({
-                                    "card": lc,
-                                    "card_id": c_id,
-                                    "href": href,
-                                    "title": title
-                                })
-                            except Exception:
-                                pass
-
-                    print(f"  Found {len(job_cards)} job cards on Page {current_page}.")
-
-                    if not job_cards:
-                        empty_page_count += 1
-                        print(f"  [!] No job cards detected on Page {current_page} (Attempt {empty_page_count}/3).")
-                        if empty_page_count >= 3:
-                            print("\n[♾️ Unstoppable Mode] Reached the end of available job listings.")
-                            print("  Waiting 60 seconds before cycling back to Page 1 for newly posted jobs...")
-                            for sec in range(60, 0, -1):
-                                print(f"  Resuming in {sec}s...", end="\r")
-                                time.sleep(1)
-                            print("\n  Refreshing job list from Page 1...")
-                            empty_page_count = 0
-                            current_page = 1
-                            try:
-                                parsed = urlparse(search_url)
-                                qs = parse_qs(parsed.query)
-                                qs['start'] = ['0']
-                                if 'currentJobId' in qs:
-                                    del qs['currentJobId']
-                                new_query = urlencode(qs, doseq=True)
-                                reset_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, new_query, parsed.fragment))
-                                page.goto(reset_url, wait_until="domcontentloaded")
-                                page.wait_for_timeout(4000)
-                            except Exception:
-                                pass
-                            continue
-                        else:
-                            next_page_num = current_page + 1
-                            expected_start = (next_page_num - 1) * 25
-                            print(f"  Advancing to Page {next_page_num} to look for more jobs...")
-                            try:
-                                parsed = urlparse(page.url)
-                                qs = parse_qs(parsed.query)
-                                qs['start'] = [str(expected_start)]
-                                new_query = urlencode(qs, doseq=True)
-                                next_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, new_query, parsed.fragment))
-                                page.goto(next_url, wait_until="domcontentloaded")
-                                page.wait_for_timeout(3500)
-                            except Exception:
-                                pass
-                            current_page = next_page_num
-                            continue
-                    else:
-                        empty_page_count = 0
-
-                    # Step 3: Process cards on current page
-                    for idx_card, item in enumerate(job_cards):
-                        if applications_done >= target_applications:
-                            break
-                            
-                        try:
-                            card = item["card"]
-                            card_id = item["card_id"]
-                            href = item["href"]
-                            job_title = item["title"]
-                            
-                            clean_url = href.split("?")[0] if href else (f"https://www.linkedin.com/jobs/view/{card_id}" if card_id.isdigit() else card_id)
-                            if clean_url and not clean_url.startswith("http"):
-                                clean_url = f"https://www.linkedin.com{clean_url}"
-
-                            # Skip if already visited or applied
-                            if card_id and (card_id in applied_urls or card_id in visited_urls):
-                                continue
-                            if clean_url and (clean_url in applied_urls or clean_url in visited_urls):
-                                continue
-                            if job_title and (job_title in applied_urls or job_title in visited_urls):
-                                continue
-
-                            # Anti-keyword check on card title
-                            if job_title and any(anti in job_title.lower() for anti in anti_keywords):
-                                print(f"  [Skipped] Non-fresher/Senior role: '{job_title}'")
-                                if card_id: visited_urls.add(card_id)
-                                continue
-
-                            if card_id: visited_urls.add(card_id)
-                            if clean_url: visited_urls.add(clean_url)
-                            if job_title: visited_urls.add(job_title)
-
-                            # Click card to open detail pane
-                            try:
-                                card.scroll_into_view_if_needed()
-                                clickable = card.query_selector("a.job-card-list__title, a.job-card-container__link, strong") or card
-                                clickable.click(force=True)
-                            except Exception:
-                                try:
-                                    page.evaluate("el => el.click()", card)
+                                    c_id = m.group(1) if m else ""
+                                    dedup_key = c_id if c_id else href.split('?')[0]
+                                    if dedup_key and dedup_key in seen_card_ids:
+                                        continue
+                                    if dedup_key:
+                                        seen_card_ids.add(dedup_key)
+                                    job_cards.append({
+                                        "card": lc,
+                                        "card_id": c_id,
+                                        "href": href,
+                                        "title": title
+                                    })
                                 except Exception:
                                     pass
-                                    
-                            human_delay(2.0, 3.0)
 
-                            # Extract detail pane title
-                            title_el = page.query_selector(".jobs-unified-top-card__job-title, .job-details-jobs-unified-top-card__job-title, h1.t-24, h1")
-                            if title_el:
-                                d_title = title_el.inner_text().strip()
-                                if d_title:
-                                    job_title = d_title
-                            if not job_title:
-                                job_title = "Software Developer"
-                                
-                            print(f"\n[Job]: {job_title}")
-                            
-                            # Check anti-keywords on full job title
-                            if any(anti in job_title.lower() for anti in anti_keywords):
-                                print(f"  [Skipped] Non-fresher/Senior role: '{job_title}'")
-                                continue
+                        print(f"  Found {len(job_cards)} job cards on Page {current_page}.")
 
-                            # Check if detail pane shows already applied
-                            applied_badge = page.query_selector(".jobs-s-apply__application-badge, .artdeco-inline-feedback--success, span:has-text('Applied')")
-                            if applied_badge and applied_badge.is_visible():
-                                print(f"  Already applied to {job_title}. Skipping.")
-                                if card_id: applied_urls.add(card_id)
-                                continue
+                        if not job_cards:
+                            empty_page_count += 1
+                            if empty_page_count >= 2:
+                                print("  No more jobs on this query. Moving to next query...")
+                                break
+                            current_page += 1
+                            continue
 
-                            # Search for Easy Apply button
-                            apply_btn = None
-                            selectors = [
-                                "button[aria-label='Easy Apply to this job']",
-                                "button.jobs-apply-button",
-                                "div.jobs-apply-button--top-card button",
-                                ".jobs-s-apply button",
-                                "button:not(.artdeco-pill):not([id*='searchFilter']):has-text('Easy Apply')",
-                                "button[aria-label*='Easy Apply']:not(.artdeco-pill):not([id*='searchFilter'])"
-                            ]
-                            
-                            for _ in range(6):
-                                for sel in selectors:
-                                    try:
-                                        candidate_btn = page.query_selector(sel)
-                                        if candidate_btn and candidate_btn.is_visible():
-                                            apply_btn = candidate_btn
-                                            break
-                                    except:
-                                        pass
-                                if apply_btn:
-                                    break
-                                time.sleep(0.8)
-                            
-                            if not apply_btn:
-                                print(f"  [Skipped] No active 'Easy Apply' button found for '{job_title}' (external or already applied).")
-                                continue
-                                
-                            btn_text = apply_btn.inner_text().strip()
-                            
-                            if "Applied" in btn_text:
-                                print(f"  Already applied ('{btn_text}'). Skipping.")
-                                if card_id: applied_urls.add(card_id)
-                                continue
-                            
-                            print(f"  Found Apply button: '{btn_text}'. Clicking...")
-                            
-                            pages_before = len(context.pages)
+                        empty_page_count = 0
+
+                        for idx_card, item in enumerate(job_cards):
+                            if applications_done >= target_applications:
+                                break
+
                             try:
-                                apply_btn.scroll_into_view_if_needed()
-                                apply_btn.click(force=True)
-                            except:
-                                page.evaluate("el => el.click()", apply_btn)
-                                
-                            human_delay(2.0, 3.0)
-                            
-                            # Check if external site opened in new tab
-                            if len(context.pages) > pages_before:
-                                print("  [Skipped] External company site redirect detected (new tab). Skipping as requested.")
-                                ext_page = context.pages[-1]
-                                if not ext_page.is_closed():
-                                    ext_page.close()
-                                continue
-                            
-                            # Check if the current URL left LinkedIn
-                            current_url = page.url.lower()
-                            if "linkedin.com" not in current_url:
-                                print(f"  [Skipped] Navigated away from LinkedIn ({current_url}). Going back...")
-                                page.go_back()
-                                time.sleep(2)
-                                continue
-                                
-                            # Check if Easy Apply modal opened
-                            modal = find_easy_apply_modal(page)
-                            if not modal:
+                                card = item["card"]
+                                card_id = item["card_id"]
+                                href = item["href"]
+                                job_title = item["title"]
+
+                                clean_url = href.split("?")[0] if href else (f"https://www.linkedin.com/jobs/view/{card_id}" if card_id.isdigit() else card_id)
+                                if clean_url and not clean_url.startswith("http"):
+                                    clean_url = f"https://www.linkedin.com{clean_url}"
+
+                                if card_id and (card_id in applied_urls or card_id in skipped_urls or card_id in visited_urls):
+                                    continue
+                                if clean_url and (clean_url in applied_urls or clean_url in skipped_urls or clean_url in visited_urls):
+                                    continue
+
+                                if job_title and any(anti in job_title.lower() for anti in anti_keywords):
+                                    print(f"  [Skipped] Non-fresher/Senior role: '{job_title}'")
+                                    record_skipped(card_id, clean_url, job_title, "anti_keyword")
+                                    continue
+
+                                if card_id:
+                                    visited_urls.add(card_id)
+                                if clean_url:
+                                    visited_urls.add(clean_url)
+
                                 try:
-                                    page.evaluate("el => el.click()", apply_btn)
-                                except:
-                                    pass
-                                time.sleep(2)
-                                modal = find_easy_apply_modal(page)
-                            
-                            if modal:
-                                success = solve_linkedin_easy_apply(page, MCANDIDATE_PROFILE)
-                                if success:
-                                    print("  ✅ Success! Applied to job via LinkedIn Apply.")
-                                    applied_jobs.append({
-                                        "id": card_id,
-                                        "url": clean_url,
-                                        "title": job_title,
-                                        "status": "Applied via AI",
-                                        "applied_at": time.strftime("%Y-%m-%d %H:%M:%S")
-                                    })
-                                    if card_id: applied_urls.add(card_id)
-                                    if clean_url: applied_urls.add(clean_url)
-                                    applied_urls.add(job_title)
+                                    card.scroll_into_view_if_needed()
+                                    clickable = card.query_selector("a.job-card-list__title, a.job-card-container__link, strong") or card
+                                    clickable.click(force=True)
+                                except Exception:
+                                    try:
+                                        page.evaluate("el => el.click()", card)
+                                    except Exception:
+                                        pass
+
+                                human_delay(1.5, 2.5)
+
+                                title_el = page.query_selector(".jobs-unified-top-card__job-title, .job-details-jobs-unified-top-card__job-title, h1.t-24, h1")
+                                if title_el:
+                                    d_title = title_el.inner_text().strip()
+                                    if d_title:
+                                        job_title = d_title
+                                if not job_title:
+                                    job_title = "Software Developer"
+
+                                print(f"\n[Job]: {job_title}")
+
+                                if any(anti in job_title.lower() for anti in anti_keywords):
+                                    print(f"  [Skipped] Non-fresher/Senior role: '{job_title}'")
+                                    record_skipped(card_id, clean_url, job_title, "anti_keyword")
+                                    continue
+
+                                applied_badge = page.query_selector(".jobs-s-apply__application-badge, .artdeco-inline-feedback--success, span:has-text('Applied')")
+                                if applied_badge and applied_badge.is_visible():
+                                    print(f"  Already applied to {job_title}. Saving ID to avoid future duplicates.")
+                                    applied_jobs.append({"id": card_id, "url": clean_url, "title": job_title, "status": "Already Applied"})
+                                    if card_id:
+                                        applied_urls.add(str(card_id))
+                                    if clean_url:
+                                        applied_urls.add(clean_url)
                                     save_json(APPLIED_JOBS_FILE, applied_jobs)
-                                    applications_done += 1
-                                else:
-                                    print("  LinkedIn Apply was not completed.")
-                                    dismiss_btn = page.query_selector("button[aria-label='Dismiss'], button[data-test-modal-close-btn], .artdeco-modal__dismiss")
-                                    if dismiss_btn:
+                                    continue
+
+                                apply_btn = None
+                                selectors = [
+                                    "button[aria-label='Easy Apply to this job']",
+                                    "button.jobs-apply-button",
+                                    "div.jobs-apply-button--top-card button",
+                                    ".jobs-s-apply button",
+                                    "button:not(.artdeco-pill):not([id*='searchFilter']):has-text('Easy Apply')",
+                                    "button[aria-label*='Easy Apply']:not(.artdeco-pill):not([id*='searchFilter'])"
+                                ]
+
+                                for _ in range(5):
+                                    for sel in selectors:
                                         try:
-                                            dismiss_btn.click(force=True)
-                                            time.sleep(1)
-                                            discard_btn = page.query_selector("button[data-test-dialog-primary-btn], button:has-text('Discard'), button span:has-text('Discard')")
-                                            if discard_btn and discard_btn.is_visible():
-                                                discard_btn.click(force=True)
-                                                time.sleep(1)
+                                            candidate_btn = page.query_selector(sel)
+                                            if candidate_btn and candidate_btn.is_visible():
+                                                apply_btn = candidate_btn
+                                                break
                                         except:
                                             pass
-                            else:
-                                print("  No LinkedIn Apply modal opened. May be external or already applied.")
-                                
-                            human_delay(1.5, 2.5)
-                            
-                        except Exception as e:
-                            error_msg = str(e)
-                            print(f"  Error processing card: {error_msg}")
-                            if "Target page, context or browser has been closed" in error_msg:
-                                print("\n[!] Browser closed manually. Exiting.")
-                                return
+                                    if apply_btn:
+                                        break
+                                    time.sleep(0.6)
 
-                    # Check if target applications met
-                    if applications_done >= target_applications:
-                        print(f"\n🎉 Target of {target_applications} applications reached!")
-                        break
+                                if not apply_btn:
+                                    print(f"  [Skipped] No active 'Easy Apply' button found for '{job_title}'.")
+                                    record_skipped(card_id, clean_url, job_title, "no_easy_apply")
+                                    continue
 
-                    # Step 4: Advance to Next Page (Page 2, 3, 4, etc.)
-                    next_page_num = current_page + 1
-                    expected_start = (next_page_num - 1) * 25
-                    print(f"\n[+] Finished scanning Page {current_page}. Advancing to Page {next_page_num}...")
+                                btn_text = apply_btn.inner_text().strip()
+                                if "Applied" in btn_text:
+                                    print(f"  Already applied ('{btn_text}'). Recording.")
+                                    applied_jobs.append({"id": card_id, "url": clean_url, "title": job_title, "status": "Already Applied"})
+                                    if card_id:
+                                        applied_urls.add(str(card_id))
+                                    if clean_url:
+                                        applied_urls.add(clean_url)
+                                    save_json(APPLIED_JOBS_FILE, applied_jobs)
+                                    continue
 
-                    # Scroll to bottom of list container so pagination buttons load into view
-                    try:
-                        page.evaluate("""() => {
-                            const list = document.querySelector('.jobs-search-results-list, .jobs-search-results-display, .scaffold-layout__list, main');
-                            if (list) list.scrollTop = list.scrollHeight;
-                        }""")
-                    except:
-                        pass
-                    page.wait_for_timeout(1500)
+                                if args.dry_run:
+                                    print("  [Dry Run] Skipping actual Easy Apply click.")
+                                    continue
 
-                    # Try clicking UI pagination buttons first
-                    ui_nav_success = False
-                    pagination_selectors = [
-                        f"button[aria-label='Page {next_page_num}']",
-                        f"li[data-test-pagination-page-btn='{next_page_num}'] button",
-                        "button[aria-label='View next page']",
-                        "button[aria-label='Next']",
-                        "button.artdeco-pagination__button--next",
-                        "li.artdeco-pagination__indicator--number.active + li button",
-                        "li.artdeco-pagination__indicator--number.selected + li button",
-                        ".artdeco-pagination button:has-text('Next')"
-                    ]
+                                print(f"  Found Apply button: '{btn_text}'. Clicking...")
+                                pages_before = len(context.pages)
+                                try:
+                                    apply_btn.scroll_into_view_if_needed()
+                                    apply_btn.click(force=True)
+                                except:
+                                    page.evaluate("el => el.click()", apply_btn)
 
-                    for sel in pagination_selectors:
-                        try:
-                            p_btn = page.query_selector(sel)
-                            if p_btn and p_btn.is_visible() and p_btn.is_enabled():
-                                print(f"  Clicking pagination button: '{sel}'...")
-                                p_btn.scroll_into_view_if_needed()
-                                p_btn.click(force=True)
-                                page.wait_for_timeout(3500)
-                                if f"start={expected_start}" in page.url or page.query_selector(f"li.active button[aria-label='Page {next_page_num}']"):
-                                    ui_nav_success = True
-                                    print(f"  Successfully advanced to Page {next_page_num} via UI click.")
-                                    break
-                        except Exception:
-                            pass
+                                human_delay(2.0, 2.5)
 
-                    # Guaranteed URL fallback if UI click did not advance
-                    if not ui_nav_success:
-                        print(f"  Advancing to Page {next_page_num} (start={expected_start}) via direct URL navigation...")
+                                if len(context.pages) > pages_before:
+                                    print("  [Skipped] External company site redirect detected.")
+                                    record_skipped(card_id, clean_url, job_title, "external_redirect")
+                                    ext_page = context.pages[-1]
+                                    if not ext_page.is_closed():
+                                        ext_page.close()
+                                    continue
+
+                                current_url = page.url.lower()
+                                if "linkedin.com" not in current_url:
+                                    print(f"  [Skipped] Navigated away from LinkedIn ({current_url}). Going back...")
+                                    record_skipped(card_id, clean_url, job_title, "external_redirect")
+                                    page.go_back()
+                                    time.sleep(2)
+                                    continue
+
+                                modal = find_easy_apply_modal(page)
+                                if not modal:
+                                    try:
+                                        page.evaluate("el => el.click()", apply_btn)
+                                    except:
+                                        pass
+                                    time.sleep(2)
+                                    modal = find_easy_apply_modal(page)
+
+                                if modal:
+                                    success = solve_linkedin_easy_apply(page, MCANDIDATE_PROFILE)
+                                    if success:
+                                        print("  ✅ Success! Applied to job via LinkedIn Easy Apply.")
+                                        applied_jobs.append({
+                                            "id": card_id,
+                                            "url": clean_url,
+                                            "title": job_title,
+                                            "status": "Applied via AI",
+                                            "applied_at": time.strftime("%Y-%m-%d %H:%M:%S")
+                                        })
+                                        if card_id:
+                                            applied_urls.add(str(card_id))
+                                        if clean_url:
+                                            applied_urls.add(clean_url)
+                                        save_json(APPLIED_JOBS_FILE, applied_jobs)
+                                        applications_done += 1
+                                    else:
+                                        print("  LinkedIn Apply was not completed.")
+                                        failed_jobs.append({"id": card_id, "url": clean_url, "title": job_title, "reason": "Easy Apply incomplete"})
+                                        save_json(FAILED_JOBS_FILE, failed_jobs)
+                                        dismiss_btn = page.query_selector("button[aria-label='Dismiss'], button[data-test-modal-close-btn], .artdeco-modal__dismiss")
+                                        if dismiss_btn:
+                                            try:
+                                                dismiss_btn.click(force=True)
+                                                time.sleep(1)
+                                                discard_btn = page.query_selector("button[data-test-dialog-primary-btn], button:has-text('Discard'), button span:has-text('Discard')")
+                                                if discard_btn and discard_btn.is_visible():
+                                                    discard_btn.click(force=True)
+                                                    time.sleep(1)
+                                            except:
+                                                pass
+                                else:
+                                    print("  No LinkedIn Apply modal opened.")
+
+                                human_delay(1.0, 2.0)
+
+                            except Exception as e:
+                                error_msg = str(e)
+                                print(f"  Error processing card: {error_msg}")
+                                if "Target page, context or browser has been closed" in error_msg:
+                                    print("\n[!] Browser closed manually. Exiting.")
+                                    return
+
+                        next_page_num = current_page + 1
+                        expected_start = (next_page_num - 1) * 25
                         try:
                             parsed = urlparse(page.url)
                             qs = parse_qs(parsed.query)
@@ -1199,19 +1147,16 @@ def run_linkedin():
                             new_query = urlencode(qs, doseq=True)
                             next_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, new_query, parsed.fragment))
                             page.goto(next_url, wait_until="domcontentloaded")
-                            page.wait_for_timeout(3500)
+                            page.wait_for_timeout(3000)
                         except Exception as err:
-                            print(f"  [!] URL navigation error: {err}")
+                            print(f"  [!] Pagination error: {err}")
+                            break
+                        current_page = next_page_num
 
-                    current_page = next_page_num
-                    human_delay(2.0, 3.0)
-                
-                print(f"\n[+] Finished session. Total applied in this session: {applications_done} jobs.")
-                
-                # Generate Report safely without KeyError: 'url'
+                print(f"\n[+] Finished LinkedIn cycle {cycle}. Total applied this run: {applications_done} jobs.")
                 report_path = os.path.join(BASE_DIR, "linkedin_final_report.md")
                 with open(report_path, "w", encoding="utf-8") as f:
-                    f.write(f"# LinkedIn Automated Application Report\n\n")
+                    f.write("# LinkedIn Zero-Interaction Automated Application Report\n\n")
                     f.write(f"**Total Applications:** {applications_done}\n\n")
                     f.write("### Successfully Applied:\n")
                     if applications_done > 0:
@@ -1221,18 +1166,20 @@ def run_linkedin():
                             f.write(f"- {title} ([Link]({link}))\n")
                     else:
                         f.write("No new applications submitted during this session.\n")
-                    
                 print(f"Report saved to: {report_path}")
 
-                if not getattr(args, 'unlimited', True):
-                    break
-        
+                if max_cycles == 0 and applications_done < target_applications:
+                    print("\n[♾️ Infinite Mode] Waiting 60s before next LinkedIn cycle...")
+                    time.sleep(60)
+
         except KeyboardInterrupt:
             print("\n[!] LinkedIn Automation stopped by user.")
             break
         except Exception as err:
             print(f"\n[!] Session encountered unexpected error: {err}")
-            print("  Auto-restarting in 10 seconds (Unstoppable Mode)...")
+            if max_cycles > 0:
+                break
+            print("  Auto-restarting in 10 seconds...")
             time.sleep(10)
 
 if __name__ == "__main__":

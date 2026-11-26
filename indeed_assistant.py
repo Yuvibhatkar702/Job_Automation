@@ -16,19 +16,19 @@ from qa_engine import answer_hr_question
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHROMIUM_DATA_DIR = os.path.join(BASE_DIR, "indeed_data")
 APPLIED_JOBS_FILE = os.path.join(BASE_DIR, "indeed_applied.json")
+SKIPPED_JOBS_FILE = os.path.join(BASE_DIR, "indeed_skipped.json")
 FAILED_JOBS_FILE = os.path.join(BASE_DIR, "indeed_failed.json")
 REPORT_FILE = os.path.join(BASE_DIR, "indeed_final_report.md")
 RESUME_PATH = os.path.join(BASE_DIR, "resume.pdf")
 
 MCANDIDATE_PROFILE = get_candidate_profile_prompt()
 
-# Search queries targeting 0-1 years / Fresher / Entry Level with iafilter=1 (Easily Apply Only)
+# Search queries targeting 0-2 years / Fresher / Entry Level with iafilter=1 (Easily Apply Only) & fromage=7 (Last 7 days)
 SEARCH_QUERIES = [
-    "https://in.indeed.com/jobs?q=software+developer+0-1+years&l=India&iafilter=1&fromage=7",
     "https://in.indeed.com/jobs?q=software+developer+fresher&l=India&iafilter=1&fromage=7",
-    "https://in.indeed.com/jobs?q=junior+software+developer&l=India&iafilter=1&fromage=7",
-    "https://in.indeed.com/jobs?q=full+stack+developer+fresher&l=India&iafilter=1&fromage=7",
-    "https://in.indeed.com/jobs?q=web+developer+fresher&l=India&iafilter=1&fromage=7",
+    "https://in.indeed.com/jobs?q=full+stack+developer+mern+fresher&l=India&iafilter=1&fromage=7",
+    "https://in.indeed.com/jobs?q=frontend+react+developer+0-2+years&l=India&iafilter=1&fromage=7",
+    "https://in.indeed.com/jobs?q=backend+node+python+java+developer+fresher&l=India&iafilter=1&fromage=7",
 ]
 
 # Roles that do NOT fit 0-1 years experience
@@ -43,6 +43,16 @@ ANTI_KEYWORDS = [
 def human_delay(min_sec=1.5, max_sec=3.5):
     """Random human-like delay to avoid bot detection."""
     time.sleep(random.uniform(min_sec, max_sec))
+
+def load_json(filepath):
+    if os.path.exists(filepath):
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+        except:
+            pass
+    return []
 
 def save_json(filepath, data):
     with open(filepath, "w", encoding="utf-8") as f:
@@ -797,31 +807,45 @@ def solve_indeed_apply_in_page(page, job_title=""):
 # ═══════════════════════════════════════════════════════════════════════════════
 # MAIN AUTOMATION RUNNER
 # ═══════════════════════════════════════════════════════════════════════════════
-applied_jobs = []
-if os.path.exists(APPLIED_JOBS_FILE):
-    with open(APPLIED_JOBS_FILE, "r", encoding="utf-8") as f:
-        try:
-            applied_jobs = json.load(f)
-        except:
-            pass
+def ensure_indeed_logged_in(page):
+    """Zero-wait if logged in; pauses only if sign-in page is blocking results."""
+    try:
+        curr = (page.url or "").lower()
+        sign_in = page.query_selector("a:has-text('Sign in'), button:has-text('Sign in')")
+        cards = page.query_selector_all("div.cardOutline, div.job_seen_beacon")
+        if ("secure.indeed.com" in curr or "auth" in curr) or (sign_in and sign_in.is_visible() and not cards):
+            print("\n[!] Indeed sign-in required. Waiting up to 60s (auto-resumes once logged in)...")
+            for sec in range(60, 0, -1):
+                cards = page.query_selector_all("div.cardOutline, div.job_seen_beacon")
+                if cards and "secure.indeed.com" not in (page.url or "").lower():
+                    print("\n[✓] Indeed ready! Continuing automatically...")
+                    return
+                print(f"Waiting for login... {sec}s remaining.", end="\r")
+                time.sleep(1)
+    except Exception:
+        pass
 
-failed_jobs = []
-if os.path.exists(FAILED_JOBS_FILE):
-    with open(FAILED_JOBS_FILE, "r", encoding="utf-8") as f:
-        try:
-            failed_jobs = json.load(f)
-        except:
-            pass
-
+applied_jobs = load_json(APPLIED_JOBS_FILE)
+skipped_jobs = load_json(SKIPPED_JOBS_FILE)
+failed_jobs = load_json(FAILED_JOBS_FILE)
 applied_keys = {job.get("key") for job in applied_jobs if job.get("key")}
+skipped_keys = {job.get("key") for job in skipped_jobs if job.get("key")}
+
+def record_skipped(jk, title, reason):
+    if jk:
+        skipped_keys.add(jk)
+        skipped_jobs.append({"key": jk, "title": title, "reason": reason})
+        save_json(SKIPPED_JOBS_FILE, skipped_jobs)
 
 def run_indeed():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Run without actually clicking final submit.")
+    parser.add_argument("--target", type=int, default=999999)
+    parser.add_argument("--max-cycles", type=int, default=0, help="Number of full query cycles to run (0 = infinite).")
     args = parser.parse_args()
 
     with sync_playwright() as p:
-        print("Launching Google Chrome...")
+        print("Launching Google Chrome (Indeed Zero-Interaction Mode)...")
         context = p.chromium.launch_persistent_context(
             CHROMIUM_DATA_DIR,
             channel="chrome",
@@ -845,11 +869,9 @@ def run_indeed():
             }
         """)
 
-        # Dynamically track newly opened tabs
         newly_opened_tabs = []
         context.on("page", lambda p: newly_opened_tabs.append(p))
 
-        # Re-use existing main page or create one, and close old leftover tabs from previous runs
         if context.pages:
             page = context.pages[0]
             for old_p in list(context.pages[1:]):
@@ -863,358 +885,328 @@ def run_indeed():
             page = context.new_page()
 
         print("\n" + "=" * 65)
-        print("  🔍 INDEED 0-1 YEARS EASILY APPLY ASSISTANT")
+        print("  🔍 INDEED ZERO-INTERACTION EASILY APPLY ASSISTANT")
         print("=" * 65)
-        print("""
-  Features:
-  - Filters strictly for 0-1 Years / Fresher Experience
-  - Filters strictly for 'Easily Apply' jobs (iafilter=1)
-  - Auto-skips external company websites
-  - Auto-skips Senior/Lead/Architect roles (> 1 year experience)
-  - Answers screening questions with AI & candidate profile
-  - Auto-submits Indeed applications
-""")
-        print("=" * 65 + "\n")
 
-        # Initial search query targeting 0-1 years and Easily Apply
-        initial_url = SEARCH_QUERIES[0]
-        try:
-            page.goto(initial_url, wait_until="domcontentloaded")
-        except Exception as e:
-            pass
-
-        print(">>> You have 45 seconds to review the browser and log in if needed! <<<")
-        for i in range(45, 0, -1):
-            print(f"Waiting... {i} seconds remaining.", end="\r")
-            time.sleep(1)
-        print("\n\nTimer finished. Starting automated application loop...\n")
-
-        target_applications = 999999
+        target_applications = getattr(args, "target", 999999)
+        max_cycles = getattr(args, "max_cycles", 0)
         applications_done = 0
         visited_keys = set()
-
-        # Start with the active page URL (preserves user-selected filters from the 45s timer)
-        current_active_url = page.url
-        queries_to_run = [current_active_url] + [q for q in SEARCH_QUERIES if q != current_active_url]
+        cycle = 0
+        first_nav = True
 
         while applications_done < target_applications:
-            for q_idx, search_url in enumerate(queries_to_run):
+            cycle += 1
+            if max_cycles > 0 and cycle > max_cycles:
+                print(f"\n[✓] Completed {max_cycles} full cycle(s) on Indeed.")
+                break
+
+            print(f"\n{'='*65}\n  🔍 INDEED CYCLE {cycle} (0-2 Yrs | Easily Apply | Last 7 Days | India)\n{'='*65}")
+
+            for q_idx, search_url in enumerate(SEARCH_QUERIES):
                 if applications_done >= target_applications:
                     break
 
-            # If it's not the initial loaded page, navigate to the query
-            if q_idx > 0:
-                print(f"\n[+] Navigating to search query: {search_url}")
+                print(f"\n[+] Query {q_idx+1}/{len(SEARCH_QUERIES)}: {search_url}")
                 try:
-                    page.goto(search_url, wait_until="domcontentloaded")
-                    page.wait_for_timeout(4000)
+                    page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+                    page.wait_for_timeout(3000)
                 except Exception as e:
                     print(f"  [!] Navigation note: {e}")
-                    page.wait_for_timeout(3000)
-            else:
-                print(f"\n[+] Processing search results currently on screen: {page.url}")
-                page.wait_for_timeout(2000)
+                    page.wait_for_timeout(2000)
 
-            for page_num in range(5):  # Scan up to 5 pages per query
-                if applications_done >= target_applications:
-                    break
+                if first_nav:
+                    ensure_indeed_logged_in(page)
+                    first_nav = False
 
-                print(f"\n--- Scanning page {page_num + 1} ({applications_done}/{target_applications} applied) ---")
-                page.wait_for_timeout(3000)
-
-                # Collect cards
-                cards = page.query_selector_all("div.cardOutline")
-                if not cards:
-                    cards = page.query_selector_all("div.job_seen_beacon")
-
-                if not cards:
-                    print("  No job cards found on this page. Checking next query...")
-                    break
-
-                new_jobs = []
-                for c in cards:
-                    try:
-                        c_text = c.inner_text()
-                        
-                        # 1. STRICT FILTER: Must have 'Easily apply'
-                        if "easily apply" not in c_text.lower():
-                            continue
-
-                        # Extract Title & Job Key
-                        title_el = c.query_selector('a[id^="job_"], a.jcs-JobTitle, h2.jobTitle a, h2.jobTitle span')
-                        title = title_el.inner_text().strip() if title_el else "Unknown Role"
-
-                        # Extract Key
-                        jk = ""
-                        if title_el:
-                            a_id = title_el.get_attribute("id") or ""
-                            if a_id.startswith("job_"):
-                                jk = a_id.replace("job_", "")
-                            elif title_el.get_attribute("data-jk"):
-                                jk = title_el.get_attribute("data-jk")
-
-                        if not jk:
-                            c_jk = c.get_attribute("data-jk") or ""
-                            if c_jk:
-                                jk = c_jk
-
-                        # Skip already processed
-                        if not jk or jk in visited_keys or jk in applied_keys:
-                            continue
-
-                        # 2. STRICT FILTER: Skip Senior/Lead roles
-                        title_lower = title.lower()
-                        if any(ak in title_lower for ak in ANTI_KEYWORDS):
-                            print(f"  [Skipped] Non-fresher/Senior role: '{title}'")
-                            continue
-
-                        # Extract Company
-                        comp_el = c.query_selector('span[data-testid="company-name"], span.companyName')
-                        company = comp_el.inner_text().strip() if comp_el else "Unknown Company"
-
-                        # Extract Location
-                        loc_el = c.query_selector('div[data-testid="text-location"], div.companyLocation')
-                        location = loc_el.inner_text().strip() if loc_el else ""
-
-                        new_jobs.append({
-                            "key": jk,
-                            "title": title,
-                            "company": company,
-                            "location": location,
-                            "card": c,
-                        })
-                    except:
-                        pass
-
-                if not new_jobs:
-                    print("  No new 0-1 year Easily Apply jobs on this view. Paginating...")
-                else:
-                    print(f"  Found {len(new_jobs)} eligible 0-1 year Easily Apply jobs!")
-
-                # Process jobs
-                for job in new_jobs:
+                for page_num in range(5):  # Scan up to 5 pages per query
                     if applications_done >= target_applications:
                         break
 
-                    visited_keys.add(job["key"])
-                    print(f"\n[Job]: {job['title']} @ {job['company']} ({job['location']})")
+                    print(f"\n--- Scanning page {page_num + 1} ({applications_done} applied this run) ---")
+                    page.wait_for_timeout(2500)
 
-                    # Dismiss any open filter popups before interacting with cards
-                    dismiss_open_popups(page)
+                    cards = page.query_selector_all("div.cardOutline")
+                    if not cards:
+                        cards = page.query_selector_all("div.job_seen_beacon")
 
-                    # 1. Click job card's title link to trigger right details pane
-                    card_clicked = False
-                    try:
-                        fresh_card = page.query_selector(f'div[data-jk="{job["key"]}"], tr[data-jk="{job["key"]}"]') or job["card"]
-                        title_anchor = fresh_card.query_selector('a.jcs-JobTitle, h2.jobTitle a, a[id^="job_"]')
-                        if title_anchor:
-                            try:
-                                title_anchor.scroll_into_view_if_needed()
-                                time.sleep(0.3)
-                                title_anchor.click(force=True)
-                                card_clicked = True
-                            except:
-                                pass
-                        if not card_clicked and fresh_card:
-                            try:
-                                fresh_card.scroll_into_view_if_needed()
-                                time.sleep(0.2)
-                                fresh_card.click(force=True)
-                                card_clicked = True
-                            except:
-                                pass
-                    except Exception as click_err:
-                        # Non-fatal: if clicking card in left list fails, direct /viewjob?jk= fallback will handle it
-                        pass
+                    if not cards:
+                        print("  No job cards found on this page. Checking next query...")
+                        break
 
-                    # 2. Wait up to 3.5 seconds for right pane to update and render apply button
-                    apply_btn = None
-                    btn_text = None
-                    for _ in range(7):
-                        time.sleep(0.5)
-                        apply_btn, btn_text = find_indeed_apply_button(page)
-                        if apply_btn or btn_text == "external":
-                            break
-
-                    # Fallback: if not found in right pane, open direct /viewjob?jk= link in new tab
-                    direct_page = None
-                    if not apply_btn and btn_text != "external" and job.get("key"):
-                        print(f"  [Fallback] Right pane not updated. Opening direct job link /viewjob?jk={job['key']}...")
-                        direct_page = context.new_page()
+                    new_jobs = []
+                    for c in cards:
                         try:
-                            direct_page.goto(f"https://in.indeed.com/viewjob?jk={job['key']}", wait_until="domcontentloaded", timeout=15000)
-                            time.sleep(2.0)
-                            apply_btn, btn_text = find_indeed_apply_button(direct_page)
-                        except Exception as e:
-                            print(f"  [!] Direct link error: {e}")
+                            c_text = c.inner_text()
+                            if "easily apply" not in c_text.lower():
+                                continue
 
-                    if btn_text == "external":
-                        print("  [Skipped] External company site application.")
-                        if direct_page and not direct_page.is_closed():
-                            direct_page.close()
-                        continue
+                            title_el = c.query_selector('a[id^="job_"], a.jcs-JobTitle, h2.jobTitle a, h2.jobTitle span')
+                            title = title_el.inner_text().strip() if title_el else "Unknown Role"
 
-                    if not apply_btn:
-                        print("  [Skipped] No internal Apply button found on card or direct page.")
-                        if direct_page and not direct_page.is_closed():
-                            direct_page.close()
-                        continue
+                            jk = ""
+                            if title_el:
+                                a_id = title_el.get_attribute("id") or ""
+                                if a_id.startswith("job_"):
+                                    jk = a_id.replace("job_", "")
+                                elif title_el.get_attribute("data-jk"):
+                                    jk = title_el.get_attribute("data-jk")
 
-                    print(f"  Found internal apply button: '{btn_text}'. Clicking...")
-                    active_apply_page = direct_page if direct_page else page
-                    pages_before = len(context.pages)
+                            if not jk:
+                                c_jk = c.get_attribute("data-jk") or ""
+                                if c_jk:
+                                    jk = c_jk
 
-                    newly_opened_tabs.clear()
-                    apply_page = None
+                            if not jk or jk in visited_keys or jk in applied_keys or jk in skipped_keys:
+                                continue
 
-                    # Strategy 1: expect_popup (direct CDP target binding)
-                    try:
-                        with active_apply_page.expect_popup(timeout=4000) as popup_info:
-                            try:
-                                apply_btn.click()
-                            except:
-                                apply_btn.evaluate("el => el.click()")
-                        apply_page = popup_info.value
-                    except:
-                        pass
+                            title_lower = title.lower()
+                            if any(ak in title_lower for ak in ANTI_KEYWORDS):
+                                print(f"  [Skipped] Non-fresher/Senior role: '{title}'")
+                                record_skipped(jk, title, "anti_keyword")
+                                continue
 
-                    # Strategy 2: If expect_popup didn't fire, check newly_opened_tabs and context.pages
-                    if not apply_page:
-                        if not newly_opened_tabs and len(context.pages) <= pages_before:
-                            try:
-                                apply_btn.click()
-                            except:
-                                apply_btn.evaluate("el => el.click()")
+                            comp_el = c.query_selector('span[data-testid="company-name"], span.companyName')
+                            company = comp_el.inner_text().strip() if comp_el else "Unknown Company"
 
-                        for _ in range(12):
-                            active_apply_page.wait_for_timeout(400)
-                            if newly_opened_tabs:
-                                apply_page = newly_opened_tabs[-1]
-                                break
-                            if len(context.pages) > pages_before:
-                                apply_page = context.pages[-1]
-                                break
+                            loc_el = c.query_selector('div[data-testid="text-location"], div.companyLocation')
+                            location = loc_el.inner_text().strip() if loc_el else ""
 
-                    # 4. Check if opened in new tab/window
-                    success = False
-                    if apply_page:
-                        try:
-                            apply_page.bring_to_front()
+                            new_jobs.append({
+                                "key": jk,
+                                "title": title,
+                                "company": company,
+                                "location": location,
+                                "card": c,
+                            })
                         except:
                             pass
 
-                        # Wait for the newly opened tab to navigate away from empty/about:blank
-                        print("  [→] Application tab opened. Waiting for URL to load...")
-                        apply_url = ""
-                        for _ in range(25):  # Wait up to 12 seconds
-                            apply_url = get_page_url(apply_page)
-                            if apply_url and "about:blank" not in apply_url:
+                    if not new_jobs:
+                        print("  No new eligible Easily Apply jobs on this view. Paginating...")
+                    else:
+                        print(f"  Found {len(new_jobs)} eligible Easily Apply jobs!")
+
+                    for job in new_jobs:
+                        if applications_done >= target_applications:
+                            break
+
+                        visited_keys.add(job["key"])
+                        print(f"\n[Job]: {job['title']} @ {job['company']} ({job['location']})")
+
+                        dismiss_open_popups(page)
+
+                        card_clicked = False
+                        try:
+                            fresh_card = page.query_selector(f'div[data-jk="{job["key"]}"], tr[data-jk="{job["key"]}"]') or job["card"]
+                            title_anchor = fresh_card.query_selector('a.jcs-JobTitle, h2.jobTitle a, a[id^="job_"]')
+                            if title_anchor:
+                                try:
+                                    title_anchor.scroll_into_view_if_needed()
+                                    time.sleep(0.3)
+                                    title_anchor.click(force=True)
+                                    card_clicked = True
+                                except:
+                                    pass
+                            if not card_clicked and fresh_card:
+                                try:
+                                    fresh_card.scroll_into_view_if_needed()
+                                    time.sleep(0.2)
+                                    fresh_card.click(force=True)
+                                    card_clicked = True
+                                except:
+                                    pass
+                        except Exception:
+                            pass
+
+                        apply_btn = None
+                        btn_text = None
+                        for _ in range(7):
+                            time.sleep(0.5)
+                            apply_btn, btn_text = find_indeed_apply_button(page)
+                            if apply_btn or btn_text == "external":
                                 break
-                            active_apply_page.wait_for_timeout(500)
 
-                        # If on smartapply trampoline (applybyapplyablejobid), wait for /form/
-                        if "smartapply" in apply_url and "/form/" not in apply_url:
-                            print("  [→] Waiting for SmartApply form redirect...")
-                            for _ in range(20):
-                                apply_url = get_page_url(apply_page)
-                                if "/form/" in apply_url:
-                                    break
-                                active_apply_page.wait_for_timeout(500)
+                        direct_page = None
+                        if not apply_btn and btn_text != "external" and job.get("key"):
+                            print(f"  [Fallback] Right pane not updated. Opening direct job link /viewjob?jk={job['key']}...")
+                            direct_page = context.new_page()
+                            try:
+                                direct_page.goto(f"https://in.indeed.com/viewjob?jk={job['key']}", wait_until="domcontentloaded", timeout=15000)
+                                time.sleep(2.0)
+                                apply_btn, btn_text = find_indeed_apply_button(direct_page)
+                            except Exception as e:
+                                print(f"  [!] Direct link error: {e}")
 
-                        print(f"  [→] Application tab loaded: {apply_url[:80]}")
-
-                        if "indeed" in apply_url or "smartapply" in apply_url:
-                            print("  [→] Opened Indeed SmartApply in new tab.")
-                            success = solve_indeed_apply_on_page(apply_page, job_title=job["title"])
-                            if not apply_page.is_closed():
-                                try:
-                                    apply_page.close()
-                                except:
-                                    pass
-                        else:
-                            print(f"  [Skipped] Opened external site ({apply_url}). Closing tab.")
-                            if not apply_page.is_closed():
-                                try:
-                                    apply_page.close()
-                                except:
-                                    pass
+                        if btn_text == "external":
+                            print("  [Skipped] External company site application.")
+                            record_skipped(job["key"], job["title"], "external_company_site")
                             if direct_page and not direct_page.is_closed():
                                 direct_page.close()
                             continue
-                    else:
-                        # In-page apply form
-                        success = solve_indeed_apply_in_page(active_apply_page, job_title=job["title"])
 
-                    if direct_page and not direct_page.is_closed():
+                        if not apply_btn:
+                            print("  [Skipped] No internal Apply button found on card or direct page.")
+                            record_skipped(job["key"], job["title"], "no_apply_button")
+                            if direct_page and not direct_page.is_closed():
+                                direct_page.close()
+                            continue
+
+                        if args.dry_run:
+                            print("  [Dry Run] Skipping actual Apply click.")
+                            if direct_page and not direct_page.is_closed():
+                                direct_page.close()
+                            continue
+
+                        print(f"  Found internal apply button: '{btn_text}'. Clicking...")
+                        active_apply_page = direct_page if direct_page else page
+                        pages_before = len(context.pages)
+
+                        newly_opened_tabs.clear()
+                        apply_page = None
+
                         try:
-                            direct_page.close()
+                            with active_apply_page.expect_popup(timeout=4000) as popup_info:
+                                try:
+                                    apply_btn.click()
+                                except:
+                                    apply_btn.evaluate("el => el.click()")
+                            apply_page = popup_info.value
                         except:
                             pass
 
-                    # 4. Record result
-                    if success:
-                        print(f"  ✅ SUCCESS: Applied to {job['title']} @ {job['company']}")
-                        record = {
-                            "key": job["key"],
-                            "title": job["title"],
-                            "company": job["company"],
-                            "location": job["location"],
-                            "status": "Applied via AI",
-                            "url": f"https://in.indeed.com/viewjob?jk={job['key']}"
-                        }
-                        applied_jobs.append(record)
-                        applied_keys.add(job["key"])
-                        save_json(APPLIED_JOBS_FILE, applied_jobs)
-                        applications_done += 1
-                    else:
-                        print(f"  [!] Application incomplete for {job['title']}")
-                        failed_jobs.append({
-                            "key": job["key"],
-                            "title": job["title"],
-                            "company": job["company"],
-                            "reason": "Apply solver could not complete"
-                        })
-                        save_json(FAILED_JOBS_FILE, failed_jobs)
+                        if not apply_page:
+                            if not newly_opened_tabs and len(context.pages) <= pages_before:
+                                try:
+                                    apply_btn.click()
+                                except:
+                                    apply_btn.evaluate("el => el.click()")
 
-                    human_delay(2.0, 4.0)
+                            for _ in range(12):
+                                active_apply_page.wait_for_timeout(400)
+                                if newly_opened_tabs:
+                                    apply_page = newly_opened_tabs[-1]
+                                    break
+                                if len(context.pages) > pages_before:
+                                    apply_page = context.pages[-1]
+                                    break
 
-                # Pagination: try Next Page
-                try:
-                    next_btn = page.query_selector(
-                        'a[data-testid="pagination-page-next"], '
-                        'a[aria-label="Next Page"], '
-                        'a.np, '
-                        'nav a:has-text("Next")'
-                    )
-                    if next_btn and next_btn.is_visible():
-                        print("Clicking Next Page...")
-                        next_btn.click()
-                        page.wait_for_timeout(4000)
-                    else:
+                        success = False
+                        if apply_page:
+                            try:
+                                apply_page.bring_to_front()
+                            except:
+                                pass
+
+                            print("  [→] Application tab opened. Waiting for URL to load...")
+                            apply_url = ""
+                            for _ in range(25):
+                                apply_url = get_page_url(apply_page)
+                                if apply_url and "about:blank" not in apply_url:
+                                    break
+                                active_apply_page.wait_for_timeout(500)
+
+                            if "smartapply" in apply_url and "/form/" not in apply_url:
+                                print("  [→] Waiting for SmartApply form redirect...")
+                                for _ in range(20):
+                                    apply_url = get_page_url(apply_page)
+                                    if "/form/" in apply_url:
+                                        break
+                                    active_apply_page.wait_for_timeout(500)
+
+                            print(f"  [→] Application tab loaded: {apply_url[:80]}")
+
+                            if "indeed" in apply_url or "smartapply" in apply_url:
+                                print("  [→] Opened Indeed SmartApply in new tab.")
+                                success = solve_indeed_apply_on_page(apply_page, job_title=job["title"])
+                                if not apply_page.is_closed():
+                                    try:
+                                        apply_page.close()
+                                    except:
+                                        pass
+                            else:
+                                print(f"  [Skipped] Opened external site ({apply_url}). Closing tab.")
+                                record_skipped(job["key"], job["title"], "external_redirect")
+                                if not apply_page.is_closed():
+                                    try:
+                                        apply_page.close()
+                                    except:
+                                        pass
+                                if direct_page and not direct_page.is_closed():
+                                    direct_page.close()
+                                continue
+                        else:
+                            success = solve_indeed_apply_in_page(active_apply_page, job_title=job["title"])
+
+                        if direct_page and not direct_page.is_closed():
+                            try:
+                                direct_page.close()
+                            except:
+                                pass
+
+                        if success:
+                            print(f"  ✅ SUCCESS: Applied to {job['title']} @ {job['company']}")
+                            record = {
+                                "key": job["key"],
+                                "title": job["title"],
+                                "company": job["company"],
+                                "location": job["location"],
+                                "status": "Applied via AI",
+                                "url": f"https://in.indeed.com/viewjob?jk={job['key']}"
+                            }
+                            applied_jobs.append(record)
+                            applied_keys.add(job["key"])
+                            save_json(APPLIED_JOBS_FILE, applied_jobs)
+                            applications_done += 1
+                        else:
+                            print(f"  [!] Application incomplete for {job['title']}")
+                            failed_jobs.append({
+                                "key": job["key"],
+                                "title": job["title"],
+                                "company": job["company"],
+                                "reason": "Apply solver could not complete"
+                            })
+                            save_json(FAILED_JOBS_FILE, failed_jobs)
+
+                        human_delay(1.5, 3.0)
+
+                    try:
+                        next_btn = page.query_selector(
+                            'a[data-testid="pagination-page-next"], '
+                            'a[aria-label="Next Page"], '
+                            'a.np, '
+                            'nav a:has-text("Next")'
+                        )
+                        if next_btn and next_btn.is_visible():
+                            print("Clicking Next Page...")
+                            next_btn.click()
+                            page.wait_for_timeout(3500)
+                        else:
+                            break
+                    except:
                         break
-                except:
-                    break
 
-            if applications_done >= target_applications:
-                break
-
-            print("\n[♾️ Unstoppable Mode] Completed scanning all Indeed queries.")
-            print("  Waiting 60 seconds before cycling queries again for newly posted jobs...")
-            for sec in range(60, 0, -1):
-                print(f"  Resuming in {sec}s...", end="\r")
-                time.sleep(1)
+            if max_cycles == 0 and applications_done < target_applications:
+                print("\n[♾️ Unstoppable Mode] Completed scanning all Indeed queries. Waiting 60s before next cycle...")
+                for sec in range(60, 0, -1):
+                    print(f"  Resuming in {sec}s...", end="\r")
+                    time.sleep(1)
 
         # ── Final Report ──────────────────────────────────────────────────
-        print(f"\n[+] Indeed run completed. Applied to {applications_done} jobs.")
+        print(f"\n[+] Indeed run completed. Applied to {applications_done} new jobs.")
         with open(REPORT_FILE, "w", encoding="utf-8") as f:
-            f.write("# Indeed 0-1 Years Automated Application Report\n\n")
+            f.write("# Indeed Zero-Interaction Automated Application Report\n\n")
             f.write(f"**Total Applications:** {applications_done}\n\n")
             f.write("### Successfully Applied:\n")
-            for job in applied_jobs[-applications_done:]:
-                t = job.get("title", "Unknown")
-                c = job.get("company", "Unknown")
-                u = job.get("url", "")
-                f.write(f"- **{t}** @ {c} ([Link]({u}))\n")
+            recent = applied_jobs[-applications_done:] if applications_done > 0 else []
+            if recent:
+                for job in recent:
+                    t = job.get("title", "Unknown")
+                    c = job.get("company", "Unknown")
+                    u = job.get("url", "")
+                    f.write(f"- **{t}** @ {c} ([Link]({u}))\n")
+            else:
+                f.write("No new applications submitted during this run.\n")
 
         print(f"Report saved to: {REPORT_FILE}")
 

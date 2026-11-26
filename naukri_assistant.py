@@ -46,46 +46,73 @@ def find_active_drawer(page):
     return None, ""
 
 def click_save_if_present(page, drawer=None):
-    """Helper to find and click an enabled Save/Submit button strictly inside the active drawer/modal."""
+    """Helper to find and click an enabled Save/Submit button (button or clickable div/span) inside the active drawer/modal."""
     scope = drawer
     if not scope:
         scope, _ = find_active_drawer(page)
     if not scope:
         return False
 
-    save_selectors = [
-        "button:has-text('Save & Apply')",
-        "button:has-text('Save and Apply')",
-        "button:has-text('Save & Continue')",
-        "button:has-text('Save')",
-        "button:has-text('Submit')",
-        "button[class*='save']",
-        "button[class*='submit']",
-        "button.btn-save",
-        "div[class*='save']:not(:has(div[class*='save']))"
-    ]
-    for sel in save_selectors:
-        try:
-            btns = scope.query_selector_all(sel)
-            for btn in btns:
-                if not btn or not btn.is_visible():
-                    continue
-                txt = btn.inner_text().strip()
-                txt_lower = txt.lower()
-                if txt_lower in ["cancel", "close", "skip", "x", "saved", ""]:
-                    continue
-                # Never click a disabled Save button
-                cls = (btn.get_attribute("class") or "").lower()
-                is_dis = (
-                    btn.is_disabled()
-                    or btn.get_attribute("disabled") is not None
-                    or btn.get_attribute("aria-disabled") == "true"
-                    or "disabled" in cls
-                )
-                if is_dis:
-                    continue
-                print(f"  [AI] Clicking Save/Submit button ('{txt}')...")
+    try:
+        target_text = scope.evaluate("""(root) => {
+            const validLabels = new Set([
+                "save", "save & apply", "save and apply", "save & continue",
+                "submit", "submit application", "confirm", "proceed"
+            ]);
+            const isVis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                const st = window.getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+            };
+            const isDisabled = (el) => {
+                if (!el) return true;
+                const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                return Boolean(
+                    el.disabled ||
+                    el.getAttribute('disabled') !== null ||
+                    el.getAttribute('aria-disabled') === 'true' ||
+                    cls.includes('disabled')
+                );
+            };
+
+            // Search inside root, and if root's parent is a drawer/chatbot wrapper, include its footer too
+            const containers = [root];
+            if (root.parentElement) {
+                const pCls = (typeof root.parentElement.className === 'string' ? root.parentElement.className : '').toLowerCase();
+                if (pCls.includes('drawer') || pCls.includes('chatbot') || root.parentElement.getAttribute('role') === 'dialog') {
+                    containers.push(root.parentElement);
+                }
+            }
+
+            document.querySelectorAll('[data-ai-save-btn]').forEach(e => e.removeAttribute('data-ai-save-btn'));
+
+            for (const cont of containers) {
+                const cands = Array.from(cont.querySelectorAll("button, div, span, a, input[type='submit'], [role='button']"));
+                // Pick the last/innermost matching visible & enabled element
+                for (let i = cands.length - 1; i >= 0; i--) {
+                    const el = cands[i];
+                    if (!isVis(el)) continue;
+                    const txt = (el.tagName === 'INPUT' ? (el.value || '') : (el.innerText || '')).trim();
+                    const tl = txt.toLowerCase();
+                    if (!validLabels.has(tl)) continue;
+                    // Skip wrapper elements that contain a child with the exact same text
+                    const hasSameChild = Array.from(el.children).some(ch => isVis(ch) && (ch.innerText || '').trim().toLowerCase() === tl);
+                    if (hasSameChild) continue;
+                    if (isDisabled(el) || isDisabled(el.parentElement)) continue;
+                    el.setAttribute('data-ai-save-btn', '1');
+                    return txt;
+                }
+            }
+            return "";
+        }""", scope)
+
+        if target_text:
+            btn = page.query_selector("[data-ai-save-btn='1']")
+            if btn:
+                print(f"  [AI] Clicking Save/Submit button ('{target_text}')...")
                 try:
+                    btn.scroll_into_view_if_needed()
                     btn.click(timeout=3000)
                 except:
                     try:
@@ -94,8 +121,8 @@ def click_save_if_present(page, drawer=None):
                         btn.click(force=True)
                 time.sleep(2.5)
                 return True
-        except:
-            pass
+    except Exception:
+        pass
     return False
 
 def solve_naukri_chatbot(page, profile):
@@ -233,62 +260,6 @@ def solve_naukri_chatbot(page, profile):
         except Exception:
             pass
 
-        # Step 2.5: If 'Skip this question' is visible inside the drawer, skip immediately and move to the next question
-        skip_el = None
-        try:
-            candidates = drawer.query_selector_all("button, .chip, div[class*='chip' i], div[class*='skip' i], span, a, li")
-            for cand in candidates:
-                try:
-                    if not cand.is_visible():
-                        continue
-                    ct = cand.inner_text().strip().lower()
-                    if ct in ["skip this question", "skip question", "skip"]:
-                        skip_el = cand  # keep innermost/last matching visible element
-                except:
-                    pass
-        except:
-            pass
-
-        if skip_el:
-            skip_state = f"skip:{question_text}"
-            if skip_state == last_answered_state:
-                stuck_rounds += 1
-                if stuck_rounds >= 3:
-                    print("  [!] Clicking 'Skip this question' did not advance chatbot. Aborting.")
-                    return False
-            else:
-                stuck_rounds = 0
-            last_answered_state = skip_state
-
-            print(f"  [AI] Found 'Skip this question' for '{question_text[:60]}'. Skipping to next question...")
-            try:
-                skip_el.click()
-            except:
-                try:
-                    skip_el.click(force=True)
-                except:
-                    try:
-                        skip_el.evaluate("el => el.click()")
-                    except:
-                        pass
-            time.sleep(2.0)
-
-            # Check if Save became enabled or drawer closed after skipping
-            try:
-                final_body = page.inner_text("body").lower() if page else ""
-                if any(s in final_body for s in ["successfully applied", "applied successfully", "application submitted"]):
-                    print("  [✓] Application completed successfully!")
-                    return True
-                new_drawer, _ = find_active_drawer(page)
-                if not new_drawer:
-                    print("  [✓] Drawer closed after skipping. Application submitted!")
-                    return True
-                if stuck_rounds >= 1:
-                    click_save_if_present(page, new_drawer)
-            except:
-                pass
-            continue
-
         # Step 3: Handle RADIO BUTTONS & OPTION CONTAINERS strictly inside `drawer`
         radio_groups_answered = 0
         try:
@@ -311,68 +282,127 @@ def solve_naukri_chatbot(page, profile):
                     time.sleep(0.5)
 
             radio_data = drawer.evaluate("""(root) => {
+                // Clear previous temporary tags
+                root.querySelectorAll('[data-ai-radio-grp]').forEach(el => {
+                    el.removeAttribute('data-ai-radio-grp');
+                    el.removeAttribute('data-ai-radio-idx');
+                });
+
                 const results = [];
                 const skipPhrases = ["thank you for showing", "kindly answer all"];
                 const isGreeting = (t) => !t || skipPhrases.some(sp => t.toLowerCase().includes(sp));
 
-                // 1. Standard radio inputs inside drawer
-                const radios = Array.from(root.querySelectorAll("input[type='radio']"));
-                const byName = {};
-                radios.forEach((r, idx) => {
-                    const name = r.name || ('grp_' + idx);
-                    if (!byName[name]) byName[name] = [];
-                    byName[name].push(r);
-                });
+                const isElemVisible = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    return (r.width > 0 && r.height > 0) || el.offsetParent !== null;
+                };
 
-                for (const [name, rList] of Object.entries(byName)) {
-                    const anyVisible = rList.some(r => r.offsetParent !== null || (r.parentElement && r.parentElement.offsetParent !== null));
-                    if (!anyVisible) continue;
-                    const isChecked = rList.some(r => r.checked);
-                    let qText = '';
-                    // Look upward from first radio's group container for the closest visible question text
-                    const grpCont = rList[0].closest('fieldset, .radio-group, div[class*="question" i], div[class*="option" i], ul, div');
-                    if (grpCont) {
-                        const legend = grpCont.querySelector('legend, label[class*="question" i], div[class*="question" i], .botMsg, div[class*="bot" i], p');
-                        if (legend && legend.offsetParent !== null && !legend.querySelector("input") && !isGreeting(legend.innerText.trim())) {
-                            qText = legend.innerText.trim();
-                        }
-                        if (!qText && grpCont.previousElementSibling && grpCont.previousElementSibling.offsetParent !== null) {
-                            const pt = grpCont.previousElementSibling.innerText.trim();
-                            if (!isGreeting(pt)) qText = pt;
+                // Helper to find the clickable label/row for a radio input
+                const getRowTarget = (r) => {
+                    if (r.id) {
+                        const lbl = root.querySelector('label[for="' + CSS.escape(r.id) + '"]');
+                        if (lbl && isElemVisible(lbl)) return lbl;
+                    }
+                    const closestLbl = r.closest('label');
+                    if (closestLbl && isElemVisible(closestLbl)) return closestLbl;
+                    const closestOpt = r.closest('div[class*="radio" i], div[class*="option" i], li');
+                    if (closestOpt && isElemVisible(closestOpt) && closestOpt.querySelectorAll('input[type="radio"]').length === 1) return closestOpt;
+                    return (r.parentElement && isElemVisible(r.parentElement)) ? r.parentElement : r;
+                };
+
+                // Helper to find closest visible question text preceding a radio element
+                const findPrecedingQuestion = (anchorEl) => {
+                    const msgNodes = Array.from(root.querySelectorAll(
+                        ".botMsg, .bot-msg, .chatbot-msg, div[class*='bot-message' i], " +
+                        "div[class*='botMsg' i], div[class*='msgText' i], div[class*='question' i], " +
+                        "label[class*='question' i], p[class*='question' i], legend, p"
+                    )).filter(el => isElemVisible(el) && !el.querySelector("input[type='radio']") && !isGreeting((el.innerText || "").trim()));
+                    let best = "";
+                    for (const m of msgNodes) {
+                        const pos = m.compareDocumentPosition(anchorEl);
+                        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+                            const txt = (m.innerText || "").trim();
+                            if (txt.length >= 4 && !["save", "skip this question", "skip"].includes(txt.toLowerCase())) {
+                                best = txt;
+                            }
                         }
                     }
+                    return best;
+                };
+
+                // 1. Standard radio inputs inside drawer
+                const radios = Array.from(root.querySelectorAll("input[type='radio']")).filter(r => {
+                    const row = getRowTarget(r);
+                    return isElemVisible(r) || isElemVisible(row);
+                });
+
+                const byGroupKey = {};
+                const groupOrder = [];
+                radios.forEach((r) => {
+                    let key = r.name;
+                    if (!key) {
+                        // Walk upward to the closest ancestor containing 2+ radio inputs
+                        let p = r.parentElement;
+                        while (p && p !== root && p.querySelectorAll("input[type='radio']").length < 2) {
+                            p = p.parentElement;
+                        }
+                        key = p ? ('anon_' + Array.from(root.querySelectorAll('*')).indexOf(p)) : 'anon_default';
+                    }
+                    if (!byGroupKey[key]) {
+                        byGroupKey[key] = [];
+                        groupOrder.push(key);
+                    }
+                    byGroupKey[key].push(r);
+                });
+
+                groupOrder.forEach((grpKey, grpIdx) => {
+                    const rList = byGroupKey[grpKey];
+                    const isChecked = rList.some(r => r.checked || r.getAttribute('aria-checked') === 'true');
+                    const qText = findPrecedingQuestion(rList[0]);
+
                     const options = rList.map((r, i) => {
-                        const lbl = (r.id ? root.querySelector('label[for="' + CSS.escape(r.id) + '"]') : null) || r.closest('label') || r.parentElement;
+                        const row = getRowTarget(r);
+                        row.setAttribute('data-ai-radio-grp', String(grpIdx));
+                        row.setAttribute('data-ai-radio-idx', String(i));
+                        r.setAttribute('data-ai-input-grp', String(grpIdx));
+                        r.setAttribute('data-ai-input-idx', String(i));
+                        const lblText = (row.innerText || "").trim() || ('Option ' + (i + 1));
                         return {
                             type: 'standard',
+                            grpIdx: grpIdx,
                             id: r.id || '',
-                            name: name,
+                            name: grpKey,
                             index: i,
                             checked: r.checked,
-                            label: lbl ? lbl.innerText.trim() : ('Option ' + (i + 1))
+                            label: lblText
                         };
                     });
+
                     results.push({
                         type: 'standard',
-                        name: name,
+                        grpIdx: grpIdx,
+                        name: grpKey,
                         isChecked: isChecked,
                         question: qText,
                         options: options
                     });
-                }
+                });
 
-                // 2. Custom radio / option containers inside drawer (only if no standard radios matched)
+                // 2. Custom radio / option containers inside drawer (when no standard radios exist)
                 if (results.length === 0) {
-                    const optionContainers = root.querySelectorAll(
+                    const optionContainers = Array.from(root.querySelectorAll(
                         "div[class*='bot-options' i], div[class*='options-container' i], div[class*='radioGroup' i], " +
-                        "div[class*='custom-radio' i], div[role='radiogroup'], ul[class*='options' i]"
-                    );
+                        "div[class*='custom-radio' i], div[role='radiogroup'], ul[class*='options' i], div[class*='ssrc' i]"
+                    )).filter(isElemVisible);
+
                     optionContainers.forEach((cont, contIdx) => {
                         const items = Array.from(cont.querySelectorAll(
                             "div[class*='option' i], div[class*='radio' i], label, li, div[role='radio']"
                         )).filter(el => {
-                            const t = el.innerText.trim();
-                            return t.length > 0 && !el.querySelector("div[class*='option' i]");
+                            if (!isElemVisible(el)) return false;
+                            const t = (el.innerText || "").trim();
+                            return t.length > 0 && !el.querySelector("div[class*='option' i]") && !["save", "skip this question", "skip"].includes(t.toLowerCase());
                         });
 
                         if (items.length >= 2) {
@@ -382,20 +412,25 @@ def solve_naukri_chatbot(page, profile):
                                 it.classList.contains('checked') ||
                                 it.getAttribute('aria-checked') === 'true'
                             );
-                            let qText = '';
-                            const prev = cont.previousElementSibling;
-                            if (prev && !isGreeting(prev.innerText.trim())) qText = prev.innerText.trim();
+                            const qText = findPrecedingQuestion(cont);
+                            const grpIdx = results.length;
 
-                            const options = items.map((it, i) => ({
-                                type: 'custom',
-                                contIndex: contIdx,
-                                index: i,
-                                checked: it.classList.contains('selected') || it.classList.contains('active'),
-                                label: it.innerText.trim()
-                            }));
+                            const options = items.map((it, i) => {
+                                it.setAttribute('data-ai-radio-grp', String(grpIdx));
+                                it.setAttribute('data-ai-radio-idx', String(i));
+                                return {
+                                    type: 'custom',
+                                    grpIdx: grpIdx,
+                                    contIndex: contIdx,
+                                    index: i,
+                                    checked: it.classList.contains('selected') || it.classList.contains('active'),
+                                    label: (it.innerText || "").trim()
+                                };
+                            });
 
                             results.push({
                                 type: 'custom',
+                                grpIdx: grpIdx,
                                 contIndex: contIdx,
                                 isChecked: isChecked,
                                 question: qText,
@@ -421,65 +456,169 @@ def solve_naukri_chatbot(page, profile):
                         ans_idx = 0
 
                     target_opt = grp["options"][ans_idx]
+                    grp_idx = grp["grpIdx"]
                     print(f"  [AI Radio]: {q[:60]} → '{target_opt['label']}'")
 
-                    clicked = False
+                    # 1. Native Playwright click on the tagged row/label element
+                    row_sel = f"[data-ai-radio-grp='{grp_idx}'][data-ai-radio-idx='{ans_idx}']"
+                    inp_sel = f"input[data-ai-input-grp='{grp_idx}'][data-ai-input-idx='{ans_idx}']"
+                    row_el = drawer.query_selector(row_sel)
+                    if row_el:
+                        try:
+                            row_el.scroll_into_view_if_needed()
+                            row_el.click(timeout=3000)
+                        except:
+                            try:
+                                row_el.click(force=True)
+                            except:
+                                pass
+                    time.sleep(0.3)
+
+                    # 2. Verify selection; if input still unchecked, click the <input> or label text directly
                     if grp["type"] == "standard":
-                        # Use Playwright native click on the visible label or option row so React registers it
-                        opt_id = target_opt.get("id")
-                        if opt_id:
+                        inp_el = drawer.query_selector(inp_sel)
+                        if inp_el and not inp_el.is_checked():
                             try:
-                                lbl_el = drawer.query_selector(f"label[for='{opt_id}']")
-                                if lbl_el and lbl_el.is_visible():
-                                    lbl_el.click()
-                                    clicked = True
+                                inp_el.click(force=True)
                             except:
                                 pass
-                        if not clicked:
-                            try:
-                                radios = drawer.query_selector_all("input[type='radio']")
-                                matching = [r for r in radios if (r.get_attribute("name") or "") == grp.get("name")] or radios
-                                if ans_idx < len(matching):
-                                    r_el = matching[ans_idx]
-                                    row_el = r_el.evaluate_handle("r => r.closest('label') || r.parentElement")
-                                    if row_el:
-                                        row_el.as_element().click(force=True)
-                                        clicked = True
-                            except:
-                                pass
-                        if not clicked:
-                            drawer.evaluate("""(root, data) => {
-                                let radio = data.id ? root.querySelector('#' + CSS.escape(data.id)) : null;
-                                if (!radio) {
-                                    const radios = Array.from(root.querySelectorAll("input[type='radio']")).filter(r => (r.name || '') === data.name);
-                                    radio = radios[data.index];
+                        if inp_el and not inp_el.is_checked():
+                            drawer.evaluate("""(root, sel) => {
+                                const r = root.querySelector(sel);
+                                if (r) {
+                                    r.click();
+                                    r.checked = true;
+                                    r.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+                                    r.dispatchEvent(new Event('input', {bubbles: true}));
+                                    r.dispatchEvent(new Event('change', {bubbles: true}));
                                 }
-                                if (radio) {
-                                    const lbl = (radio.id ? root.querySelector('label[for="' + CSS.escape(radio.id) + '"]') : null) || radio.closest('label') || radio.parentElement;
-                                    if (lbl) lbl.click();
-                                    else radio.click();
-                                }
-                            }""", {"id": opt_id, "name": grp.get("name"), "index": ans_idx})
-                    else:
-                        drawer.evaluate("""(root, data) => {
-                            const optionContainers = root.querySelectorAll(
-                                "div[class*='bot-options' i], div[class*='options-container' i], div[class*='radioGroup' i], " +
-                                "div[class*='custom-radio' i], div[role='radiogroup'], ul[class*='options' i]"
-                            );
-                            const cont = optionContainers[data.contIndex];
-                            if (cont) {
-                                const items = Array.from(cont.querySelectorAll(
-                                    "div[class*='option' i], div[class*='radio' i], label, li, div[role='radio']"
-                                )).filter(el => el.innerText.trim().length > 0 && !el.querySelector("div[class*='option' i]"));
-                                const target = items[data.index];
-                                if (target) target.click();
-                            }
-                        }""", {"contIndex": grp.get("contIndex"), "index": ans_idx})
+                            }""", inp_sel)
 
                     radio_groups_answered += 1
                     time.sleep(0.6)
         except Exception as e:
             pass
+
+        # Step 3.2: Handle CHECKBOXES strictly inside `drawer` (multi-select skills/locations or consent)
+        checkboxes_answered = 0
+        try:
+            cb_data = drawer.evaluate("""(root) => {
+                root.querySelectorAll('[data-ai-cb-idx]').forEach(el => el.removeAttribute('data-ai-cb-idx'));
+                const isVis = (el) => el && ((el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0) || el.offsetParent !== null);
+                const msgNodes = Array.from(root.querySelectorAll(
+                    ".botMsg, .bot-msg, .chatbot-msg, div[class*='bot-message' i], div[class*='botMsg' i], div[class*='msgText' i], div[class*='question' i], p"
+                )).filter(el => isVis(el) && !el.querySelector("input, button") && !(el.innerText || "").toLowerCase().includes("thank you for showing"));
+                const lastMsg = msgNodes.length > 0 ? msgNodes[msgNodes.length - 1] : null;
+                const isCurrentTurn = (el) => !lastMsg || (lastMsg.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+                const cbs = Array.from(root.querySelectorAll("input[type='checkbox']")).filter(cb => {
+                    const row = (cb.id ? root.querySelector('label[for="' + CSS.escape(cb.id) + '"]') : null) || cb.closest('label') || cb.parentElement;
+                    return (isVis(cb) || isVis(row)) && isCurrentTurn(cb) && !cb.disabled;
+                });
+                const anyChecked = cbs.some(cb => cb.checked);
+                const items = cbs.map((cb, idx) => {
+                    const row = (cb.id ? root.querySelector('label[for="' + CSS.escape(cb.id) + '"]') : null) || cb.closest('label') || cb.parentElement;
+                    (row || cb).setAttribute('data-ai-cb-idx', String(idx));
+                    return {
+                        idx: idx,
+                        checked: cb.checked,
+                        label: (row ? row.innerText : '').trim()
+                    };
+                });
+                return { anyChecked: anyChecked, items: items };
+            }""", drawer)
+
+            if cb_data and cb_data.get("items") and not cb_data.get("anyChecked"):
+                skill_kws = ["react", "node", "javascript", "python", "java", "html", "css", "sql", "mongo", "full stack", "mern", "next", "express", "agree", "consent", "confirm", "terms", "certify", "pune", "mumbai", "bengaluru", "bangalore", "remote", "hybrid", "yes"]
+                picked = []
+                for it in cb_data["items"]:
+                    if any(kw in it["label"].lower() for kw in skill_kws):
+                        picked.append(it)
+                if not picked:
+                    picked = [cb_data["items"][0]]
+                for it in picked[:3]:
+                    cb_el = drawer.query_selector(f"[data-ai-cb-idx='{it['idx']}']")
+                    if cb_el:
+                        try:
+                            cb_el.click()
+                        except:
+                            cb_el.click(force=True)
+                        print(f"  [AI Checkbox]: Selected '{it['label'][:50]}'")
+                        checkboxes_answered += 1
+                        time.sleep(0.3)
+        except Exception:
+            pass
+
+        # Step 3.5: If NO radio/checkbox was answered and an active 'Skip this question' appears AFTER the latest question, skip it
+        if radio_groups_answered == 0 and checkboxes_answered == 0:
+            skip_el = None
+            try:
+                has_active_skip = drawer.evaluate("""(root) => {
+                    root.querySelectorAll('[data-ai-skip-target]').forEach(el => el.removeAttribute('data-ai-skip-target'));
+                    const isVis = (el) => el && ((el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0) || el.offsetParent !== null);
+                    const msgNodes = Array.from(root.querySelectorAll(
+                        ".botMsg, .bot-msg, .chatbot-msg, div[class*='bot-message' i], div[class*='botMsg' i], div[class*='msgText' i], div[class*='question' i], p"
+                    )).filter(el => isVis(el) && !el.querySelector("input, button") && !(el.innerText || "").toLowerCase().includes("thank you for showing"));
+                    const lastMsg = msgNodes.length > 0 ? msgNodes[msgNodes.length - 1] : null;
+
+                    const cands = Array.from(root.querySelectorAll("button, .chip, div[class*='chip' i], div[class*='skip' i], span, a, li")).filter(el => {
+                        if (!isVis(el)) return false;
+                        const t = (el.innerText || "").trim().toLowerCase();
+                        return ["skip this question", "skip question", "skip"].includes(t);
+                    });
+                    // Only pick the last visible skip button that appears AFTER the latest bot message (so old chat history skips are ignored)
+                    for (let i = cands.length - 1; i >= 0; i--) {
+                        const c = cands[i];
+                        if (!lastMsg || (lastMsg.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                            c.setAttribute('data-ai-skip-target', '1');
+                            return true;
+                        }
+                    }
+                    return false;
+                }""", drawer)
+                if has_active_skip:
+                    skip_el = drawer.query_selector("[data-ai-skip-target='1']")
+            except:
+                pass
+
+            if skip_el:
+                skip_state = f"skip:{question_text}"
+                if skip_state == last_answered_state:
+                    stuck_rounds += 1
+                    if stuck_rounds >= 3:
+                        print("  [!] Clicking 'Skip this question' did not advance chatbot. Aborting.")
+                        return False
+                else:
+                    stuck_rounds = 0
+                last_answered_state = skip_state
+
+                print(f"  [AI] Found 'Skip this question' for '{question_text[:60]}'. Skipping to next question...")
+                try:
+                    skip_el.click()
+                except:
+                    try:
+                        skip_el.click(force=True)
+                    except:
+                        try:
+                            skip_el.evaluate("el => el.click()")
+                        except:
+                            pass
+                time.sleep(2.0)
+
+                try:
+                    final_body = page.inner_text("body").lower() if page else ""
+                    if any(s in final_body for s in ["successfully applied", "applied successfully", "application submitted"]):
+                        print("  [✓] Application completed successfully!")
+                        return True
+                    new_drawer, _ = find_active_drawer(page)
+                    if not new_drawer:
+                        print("  [✓] Drawer closed after skipping. Application submitted!")
+                        return True
+                    if stuck_rounds >= 1:
+                        click_save_if_present(page, new_drawer)
+                except:
+                    pass
+                continue
 
         # Step 4: Handle CHAT TEXT INPUT strictly inside `drawer`
         chat_input = None
@@ -493,14 +632,27 @@ def solve_naukri_chatbot(page, profile):
             "[contenteditable='true']"
         ]:
             try:
-                el = drawer.query_selector(sel)
-                if el and el.is_visible() and not el.is_disabled():
-                    chat_input = el
+                els = drawer.query_selector_all(sel)
+                for el in reversed(els):
+                    if el and el.is_visible() and not el.is_disabled():
+                        # Ignore old inputs from earlier chat turns unless it's the persistent chat box
+                        is_current = drawer.evaluate("""(root, inp) => {
+                            const ph = (inp.getAttribute('placeholder') || '').toLowerCase();
+                            if (ph.includes('type message') || ph.includes('message here')) return true;
+                            const msgNodes = Array.from(root.querySelectorAll(".botMsg, .bot-msg, .chatbot-msg, div[class*='bot-message' i], div[class*='botMsg' i], div[class*='msgText' i], div[class*='question' i], p"))
+                                .filter(e => e.offsetParent !== null && !e.querySelector("input, button") && !(e.innerText || "").toLowerCase().includes("thank you for showing"));
+                            const lastMsg = msgNodes.length > 0 ? msgNodes[msgNodes.length - 1] : null;
+                            return !lastMsg || Boolean(lastMsg.compareDocumentPosition(inp) & Node.DOCUMENT_POSITION_FOLLOWING);
+                        }""", el)
+                        if is_current:
+                            chat_input = el
+                            break
+                if chat_input:
                     break
             except:
                 pass
 
-        if chat_input and radio_groups_answered == 0:
+        if chat_input and radio_groups_answered == 0 and checkboxes_answered == 0:
             try:
                 curr_val = chat_input.evaluate("e => (e.value !== undefined ? e.value : e.innerText || '').trim()")
             except:
@@ -662,21 +814,37 @@ def solve_naukri_chatbot(page, profile):
         unanswered_fields = False
         try:
             unanswered_fields = drawer.evaluate("""(root) => {
-                const radios = Array.from(root.querySelectorAll("input[type='radio']"));
+                const isVis = (el) => el && ((el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0) || el.offsetParent !== null);
+                const msgNodes = Array.from(root.querySelectorAll(
+                    ".botMsg, .bot-msg, .chatbot-msg, div[class*='bot-message' i], div[class*='botMsg' i], div[class*='msgText' i], div[class*='question' i], p"
+                )).filter(el => isVis(el) && !el.querySelector("input, button") && !(el.innerText || "").toLowerCase().includes("thank you for showing"));
+                const lastMsg = msgNodes.length > 0 ? msgNodes[msgNodes.length - 1] : null;
+                const isCurrentTurn = (el) => !lastMsg || (lastMsg.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+                const radios = Array.from(root.querySelectorAll("input[type='radio']")).filter(r => {
+                    const row = (r.id ? root.querySelector('label[for="' + CSS.escape(r.id) + '"]') : null) || r.closest('label') || r.parentElement;
+                    return (isVis(r) || isVis(row)) && isCurrentTurn(r);
+                });
                 if (radios.length > 0) {
                     const byName = {};
-                    radios.forEach((r, i) => {
-                        const name = r.name || ('unnamed_' + i);
-                        if (!byName[name]) byName[name] = [];
-                        byName[name].push(r);
+                    radios.forEach((r) => {
+                        let key = r.name;
+                        if (!key) {
+                            let p = r.parentElement;
+                            while (p && p !== root && p.querySelectorAll("input[type='radio']").length < 2) {
+                                p = p.parentElement;
+                            }
+                            key = p ? ('anon_' + Array.from(root.querySelectorAll('*')).indexOf(p)) : 'anon_default';
+                        }
+                        if (!byName[key]) byName[key] = [];
+                        byName[key].push(r);
                     });
                     for (const rList of Object.values(byName)) {
                         if (!rList.some(r => r.checked)) return true;
                     }
                 }
                 const inputs = Array.from(root.querySelectorAll("input:not([type='hidden']):not([type='radio']):not([type='checkbox']):not([type='file']):not([type='submit']):not([type='button']), textarea")).filter(e => {
-                    const r = e.getBoundingClientRect();
-                    return (r.width > 0 || e.offsetParent !== null) && !e.disabled && !e.readOnly;
+                    return isVis(e) && !e.disabled && !e.readOnly && isCurrentTurn(e);
                 });
                 for (const inp of inputs) {
                     if (!inp.value.trim()) return true;
@@ -694,7 +862,7 @@ def solve_naukri_chatbot(page, profile):
                 return False
             continue
 
-        answered_anything = (radio_groups_answered > 0 or form_inputs_answered > 0 or selects_answered > 0)
+        answered_anything = (radio_groups_answered > 0 or checkboxes_answered > 0 or form_inputs_answered > 0 or selects_answered > 0)
         current_state = f"q:{question_text}_r:{radio_groups_answered}_i:{form_inputs_answered}_s:{selects_answered}"
         if current_state == last_answered_state and not answered_anything:
             stuck_rounds += 1
@@ -729,8 +897,8 @@ def solve_naukri_chatbot(page, profile):
                     return True
                 print("  [AI] Chatbot still active with next question. Continuing loop...")
                 continue
-        elif stuck_rounds >= 3:
-            # No active inputs/radios found for 3 turns — try enabled Save if present, else abort
+        elif stuck_rounds >= 1:
+            # All visible fields answered on screen — try enabled Save if present
             if click_save_if_present(page, drawer):
                 time.sleep(2.5)
                 try:
@@ -739,12 +907,23 @@ def solve_naukri_chatbot(page, profile):
                     if "saveapply" in final_url or ("oops" in final_body and "incomplete" in final_body):
                         print("  [!] Naukri returned incomplete information error page.")
                         return False
+                    if any(s in final_body for s in [
+                        "successfully applied", "applied successfully", "application has been sent",
+                        "already applied", "thank you for applying", "your application is submitted",
+                        "application submitted successfully"
+                    ]):
+                        print("  [✓] Confirmed application success banner!")
+                        return True
                 except:
                     pass
                 new_drawer, _ = find_active_drawer(page)
-                return not bool(new_drawer)
-            print("  [!] No actionable questions or enabled Save button found in drawer.")
-            return False
+                if not new_drawer:
+                    print("  [✓] Drawer closed after Save. Application submitted!")
+                    return True
+                continue
+            elif stuck_rounds >= 3:
+                print("  [!] No actionable questions or enabled Save button found in drawer.")
+                return False
 
     return False
 
@@ -752,49 +931,110 @@ def solve_naukri_chatbot(page, profile):
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CHROMIUM_DATA_DIR = os.path.join(BASE_DIR, "naukri_data")
 APPLIED_JOBS_FILE = os.path.join(BASE_DIR, "naukri_applied.json")
+SKIPPED_JOBS_FILE = os.path.join(BASE_DIR, "naukri_skipped.json")
 FAILED_JOBS_FILE = os.path.join(BASE_DIR, "naukri_failed.json")
 REPORT_FILE = os.path.join(BASE_DIR, "naukri_final_report.md")
 
 # Dynamic Candidate Profile
 MCANDIDATE_PROFILE = get_candidate_profile_prompt()
+RESUME_PATH = os.path.join(BASE_DIR, "resume.pdf")
 
-RESUME_PATH = "Resume.pdf"
+# Pre-filtered All-India 0-2 yrs / Last 7 Days Search Queries
+NAUKRI_SEARCH_QUERIES = [
+    "https://www.naukri.com/software-developer-jobs?experience=0&jobAge=7",
+    "https://www.naukri.com/full-stack-developer-mern-stack-developer-jobs?experience=0&jobAge=7",
+    "https://www.naukri.com/react-js-frontend-developer-jobs?experience=0&jobAge=7",
+    "https://www.naukri.com/backend-developer-node-js-python-java-jobs?experience=0&jobAge=7",
+]
 
 # Helpers
 def human_delay(min_sec=1.0, max_sec=3.0):
     time.sleep(random.uniform(min_sec, max_sec))
 
+def load_json_list(filepath):
+    if os.path.exists(filepath):
+        with open(filepath, "r", encoding="utf-8") as f:
+            try:
+                data = json.load(f)
+                return data if isinstance(data, list) else []
+            except:
+                pass
+    return []
+
 def save_json(filepath, data):
-    with open(filepath, "w") as f:
-        json.dump(data, f, indent=4)
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=4, ensure_ascii=False)
 
-applied_jobs = []
-if os.path.exists(APPLIED_JOBS_FILE):
-    with open(APPLIED_JOBS_FILE, "r") as f:
-        try:
-            applied_jobs = json.load(f)
-        except:
-            pass
+def extract_naukri_job_id(url: str) -> str:
+    """Extract canonical Naukri job ID from URL (prevents duplicate applications across query strings)."""
+    if not url:
+        return ""
+    clean = url.split("?")[0].rstrip("/")
+    m = re.search(r'-(\d{8,15})$', clean)
+    if m:
+        return m.group(1)
+    return clean
 
-failed_jobs = []
-if os.path.exists(FAILED_JOBS_FILE):
-    with open(FAILED_JOBS_FILE, "r") as f:
-        try:
-            failed_jobs = json.load(f)
-        except:
-            pass
+def ensure_naukri_logged_in(page):
+    """Zero-wait if already logged in; only pauses if login button is visible and user needs to sign in."""
+    try:
+        login_btn = page.query_selector("a#login_Layer, a:has-text('Login'), button:has-text('Login')")
+        profile_icon = page.query_selector(".nI-gNb-drawer, div[class*='user-name'], img[alt*='profile' i]")
+        if login_btn and login_btn.is_visible() and not (profile_icon and profile_icon.is_visible()):
+            print("\n[!] Naukri login required. Waiting up to 60s for sign-in (auto-resumes immediately once logged in)...")
+            for sec in range(60, 0, -1):
+                profile_icon = page.query_selector(".nI-gNb-drawer, div[class*='user-name'], img[alt*='profile' i]")
+                login_btn = page.query_selector("a#login_Layer, a:has-text('Login')")
+                if (profile_icon and profile_icon.is_visible()) or not (login_btn and login_btn.is_visible()):
+                    print("\n[✓] Login detected! Continuing automatically...")
+                    return
+                print(f"Waiting for login... {sec}s remaining.", end="\r")
+                time.sleep(1)
+            print("\n[!] Login wait finished. Proceeding...")
+    except Exception:
+        pass
 
-applied_urls = {job.get("url") for job in applied_jobs if job.get("url")}
+applied_jobs = load_json_list(APPLIED_JOBS_FILE)
+skipped_jobs = load_json_list(SKIPPED_JOBS_FILE)
+failed_jobs = load_json_list(FAILED_JOBS_FILE)
+
+applied_ids = set()
+for job in applied_jobs:
+    if job.get("id"):
+        applied_ids.add(str(job["id"]))
+    if job.get("url"):
+        applied_ids.add(job["url"].split("?")[0])
+        jid = extract_naukri_job_id(job["url"])
+        if jid:
+            applied_ids.add(jid)
+
+skipped_ids = set()
+for job in skipped_jobs:
+    if job.get("id"):
+        skipped_ids.add(str(job["id"]))
+    if job.get("url"):
+        skipped_ids.add(job["url"].split("?")[0])
+        jid = extract_naukri_job_id(job["url"])
+        if jid:
+            skipped_ids.add(jid)
+
+def record_skipped(job_id: str, clean_url: str, title: str, reason: str):
+    if job_id:
+        skipped_ids.add(job_id)
+    if clean_url:
+        skipped_ids.add(clean_url)
+    skipped_jobs.append({"id": job_id, "url": clean_url, "title": title, "reason": reason})
+    save_json(SKIPPED_JOBS_FILE, skipped_jobs)
 
 def run_naukri():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Run without actually clicking submit.")
     parser.add_argument("--target", type=int, default=999999, help="Target number of applications to submit.")
-    parser.add_argument("--unlimited", action="store_true", default=True, help="Run continuously without stopping.")
+    parser.add_argument("--max-cycles", type=int, default=0, help="Number of full query cycles to run (0 = infinite).")
     args = parser.parse_args()
 
     with sync_playwright() as p:
-        print("Launching Google Chrome...")
+        print("Launching Google Chrome (Naukri Zero-Interaction Mode)...")
         context = p.chromium.launch_persistent_context(
             CHROMIUM_DATA_DIR,
             channel="chrome",
@@ -804,245 +1044,304 @@ def run_naukri():
         )
         page = context.pages[0] if context.pages else context.new_page()
 
-        print("\n=======================================================")
-        print("1. Please apply any filters you want (Location, Experience, etc).")
-        print("2. Wait for the page to load your filtered jobs.")
-        print("3. Press ENTER in this terminal when you are ready!")
-        print("=======================================================\n")
-
-        page.goto("https://www.naukri.com/software-developer-jobs")
-
-        print("\n>>> You have 45 seconds to set your filters in the browser window! <<<")
-        for i in range(45, 0, -1):
-            print(f"Waiting... {i} seconds remaining.", end="\r")
-            time.sleep(1)
-        print("\n\nTime's up! Proceeding with the search results currently on screen...\n")
-
-        search_url = page.url
-        print(f"\n[+] Starting automated application loop on: {search_url}")
-
         target_applications = getattr(args, 'target', 999999)
+        max_cycles = getattr(args, 'max_cycles', 0)
         applications_done = 0
 
-        tech_keywords = [
-            "software", "developer", "engineer", "full stack", "mern", "react",
-            "frontend", "backend", "node", "java", "python", "sde-1", "application"
-        ]
         anti_keywords = [
             "senior", "lead", "principal", "manager", "architect",
-            "sales", "marketing", "bpo", "support", "sr", "sr.", "head", "director", "vp"
+            "sales", "marketing", "bpo", "support", "sr ", "sr.", "head", "director", "vp",
+            "staff", "3+", "4+", "5+", "6+"
         ]
 
-        empty_scroll_count = 0
-        visited_urls = set()
+        visited_ids = set()
+        cycle = 0
+        first_nav = True
 
         while applications_done < target_applications:
-            print(f"\n--- Scanning page for jobs ({applications_done}/{target_applications} applied) ---")
-            try:
-                page.wait_for_selector("a.title", timeout=5000)
-            except:
-                pass
-            page.wait_for_timeout(3000)
+            cycle += 1
+            if max_cycles > 0 and cycle > max_cycles:
+                print(f"\n[✓] Completed {max_cycles} full cycle(s) on Naukri.")
+                break
 
-            job_cards = page.query_selector_all("div.srp-jobtuple-wrapper, article.jobTuple, div.jobTuple")
-            job_links = []
-            for card in job_cards:
-                try:
-                    date_el = card.query_selector("span.job-post-day, span.date, span.postedDate, span[class*='date']")
-                    if date_el:
-                        date_text = date_el.inner_text().strip().lower()
-                        if "month" in date_text or "30+" in date_text:
-                            continue
-                        match = re.search(r'(\d+)\s*day', date_text)
-                        if match:
-                            days = int(match.group(1))
-                            if days > 7:
-                                continue
+            print(f"\n{'='*65}\n  🟢 NAUKRI CYCLE {cycle} (0-2 Yrs | Last 7 Days | All India)\n{'='*65}")
 
-                    card_text = card.inner_text().lower()
-                    if "company website" in card_text or "company site" in card_text:
-                        continue
-
-                    title_link = card.query_selector("a.title")
-                    if title_link:
-                        href = title_link.get_attribute("href")
-                        if href and "naukri.com/job-listings" in href:
-                            if href not in applied_urls and href not in visited_urls:
-                                job_links.append(href)
-                except:
-                    pass
-
-            if len(job_links) == 0:
-                empty_scroll_count += 1
-                if empty_scroll_count > 3:
-                    print("\n[♾️ Unstoppable Mode] Reached the end of available Naukri jobs.")
-                    print("  Waiting 60 seconds before cycling back to Page 1 for newly posted jobs...")
-                    for sec in range(60, 0, -1):
-                        print(f"  Resuming in {sec}s...", end="\r")
-                        time.sleep(1)
-                    empty_scroll_count = 0
-                    try:
-                        page.goto(search_url)
-                        page.wait_for_timeout(4000)
-                    except Exception:
-                        pass
-                    continue
-                print("No new jobs found on this page. Attempting to scroll...")
-                page.mouse.wheel(0, 3000)
-                page.wait_for_timeout(2000)
-                next_btn = page.query_selector("a.fright, span:has-text('Next'), a[rel='next'], button[class*='next'], a[class*='next'], a:has-text('Next'), a:has-text('>')")
-                if next_btn:
-                    print("Clicking Next Page...")
-                    next_btn.click(force=True)
-                    try:
-                        page.wait_for_load_state("networkidle", timeout=5000)
-                    except:
-                        pass
-                    page.wait_for_timeout(4000)
-                continue
-
-            empty_scroll_count = 0
-
-            for job_url in job_links:
+            for q_idx, search_url in enumerate(NAUKRI_SEARCH_QUERIES):
                 if applications_done >= target_applications:
                     break
 
-                visited_urls.add(job_url)
-                print(f"\nNavigating to: {job_url}")
-
+                print(f"\n[+] Query {q_idx+1}/{len(NAUKRI_SEARCH_QUERIES)}: {search_url}")
                 try:
-                    new_page = context.new_page()
-                    new_page.goto(job_url)
-                    new_page.wait_for_load_state("domcontentloaded")
-                    human_delay(2.0, 4.0)
+                    page.goto(search_url, wait_until="domcontentloaded", timeout=30000)
+                except Exception as e:
+                    print(f"  [!] Navigation note: {e}")
 
-                    title_el = new_page.query_selector("h1")
-                    job_title = title_el.inner_text().strip() if title_el else "Unknown Role"
-                    print(f"Title: {job_title}")
+                if first_nav:
+                    page.wait_for_timeout(2000)
+                    ensure_naukri_logged_in(page)
+                    first_nav = False
 
-                    apply_btn = new_page.query_selector("button.apply-button, button:has-text('Apply'), a:has-text('Apply'), button[id*='apply']")
-                    if not apply_btn:
-                        print("  No Apply button found (already applied or closed).")
-                        new_page.close()
-                        continue
+                empty_scroll_count = 0
+                for page_num in range(1, 11):  # Up to 10 pages per query
+                    if applications_done >= target_applications:
+                        break
 
-                    btn_text = apply_btn.inner_text().strip().lower()
-                    btn_href = (apply_btn.get_attribute("href") or "").lower()
+                    print(f"\n--- Scanning Page {page_num} ({applications_done} applied this run) ---")
+                    try:
+                        page.wait_for_selector("a.title", timeout=6000)
+                    except:
+                        pass
+                    page.wait_for_timeout(2000)
 
-                    if "company website" in btn_text or "company site" in btn_text or (btn_href and "naukri.com" not in btn_href and btn_href.startswith("http")):
-                        print(f"  [Skipped] Job specifies external company website link ('{btn_text}'). Skipping as requested.")
-                        new_page.close()
-                        continue
-
-                    print("  Found internal Apply button. Clicking...")
-                    pages_before = len(context.pages)
-                    apply_btn.click(force=True)
-                    human_delay(2.0, 3.0)
-
-                    if len(context.pages) > pages_before:
-                        new_tab = context.pages[-1]
+                    job_cards = page.query_selector_all("div.srp-jobtuple-wrapper, article.jobTuple, div.jobTuple")
+                    job_links = []
+                    for card in job_cards:
                         try:
-                            new_tab.wait_for_load_state("domcontentloaded", timeout=4000)
+                            title_link = card.query_selector("a.title")
+                            if not title_link:
+                                continue
+                            href = title_link.get_attribute("href") or ""
+                            if "naukri.com/job-listings" not in href:
+                                continue
+
+                            clean_url = href.split("?")[0]
+                            job_id = extract_naukri_job_id(clean_url)
+                            card_title = title_link.inner_text().strip()
+
+                            # Strict deduplication check BEFORE opening any tab
+                            if (job_id and (job_id in applied_ids or job_id in skipped_ids or job_id in visited_ids)) or \
+                               (clean_url in applied_ids or clean_url in skipped_ids or clean_url in visited_ids):
+                                continue
+
+                            # Date / freshness check (<= 7 days)
+                            date_el = card.query_selector("span.job-post-day, span.date, span.postedDate, span[class*='date']")
+                            if date_el:
+                                date_text = date_el.inner_text().strip().lower()
+                                if "month" in date_text or "30+" in date_text:
+                                    continue
+                                match = re.search(r'(\d+)\s*day', date_text)
+                                if match and int(match.group(1)) > 7:
+                                    continue
+
+                            card_text = card.inner_text().lower()
+                            if "company website" in card_text or "company site" in card_text:
+                                record_skipped(job_id, clean_url, card_title, "external_company_site")
+                                continue
+
+                            # Anti-keyword filter on title
+                            if any(ak in card_title.lower() for ak in anti_keywords):
+                                record_skipped(job_id, clean_url, card_title, "anti_keyword")
+                                continue
+
+                            # Experience range check (skip if min exp > 2 yrs)
+                            exp_match = re.search(r'(\d+)\s*-\s*(\d+)\s*yr', card_text)
+                            if exp_match and int(exp_match.group(1)) > 2:
+                                record_skipped(job_id, clean_url, card_title, "experience_gt_2")
+                                continue
+
+                            job_links.append((href, clean_url, job_id))
                         except:
                             pass
-                        new_tab_url = new_tab.url.lower()
-                        if "naukri.com" in new_tab_url:
-                            print(f"  [→] Application opened in new Naukri tab: {new_tab_url}")
-                            new_page = new_tab
-                        else:
-                            print(f"  [Skipped] Job redirects to external company career page ({new_tab_url}). Skipping as requested.")
-                            if not new_tab.is_closed():
-                                new_tab.close()
-                            if not new_page.is_closed():
-                                new_page.close()
+
+                    if len(job_links) == 0:
+                        empty_scroll_count += 1
+                        if empty_scroll_count >= 2:
+                            print("  No more unapplied jobs on this query. Moving to next query...")
+                            break
+                        page.mouse.wheel(0, 2500)
+                        page.wait_for_timeout(1500)
+                        next_btn = page.query_selector("a.fright, span:has-text('Next'), a[rel='next'], button[class*='next'], a[class*='next'], a:has-text('Next')")
+                        if next_btn and next_btn.is_visible():
+                            next_btn.click(force=True)
+                            page.wait_for_timeout(3000)
                             continue
+                        break
 
-                    current_url = new_page.url.lower()
-                    if "naukri.com" not in current_url:
-                        print(f"  [Skipped] Job redirects to external company career page ({current_url}). Skipping as requested.")
-                        if not new_page.is_closed():
-                            new_page.close()
-                        continue
+                    empty_scroll_count = 0
 
-                    # Internal Naukri apply
-                    human_delay(2.0, 3.0)
+                    for job_url, clean_url, job_id in job_links:
+                        if applications_done >= target_applications:
+                            break
 
-                    try:
-                        curr_u = new_page.url.lower()
-                        body_text = new_page.inner_text("body").lower()
-                    except:
-                        curr_u = ""
-                        body_text = ""
+                        if job_id:
+                            visited_ids.add(job_id)
+                        visited_ids.add(clean_url)
+                        print(f"\nNavigating to: {clean_url}")
 
-                    if "saveapply" in curr_u or ("oops" in body_text and "incomplete" in body_text):
-                        print("  [!] Application failed: Naukri returned 'Oops! Incomplete information' error page.")
-                        success = False
-                    elif "successfully applied" in body_text or "applied successfully" in body_text:
-                        print("  Success! (Instant Apply)")
-                        success = True
-                    else:
-                        success = solve_naukri_chatbot(new_page, MCANDIDATE_PROFILE)
-                        if success:
+                        orig_page = None
+                        new_page = None
+                        try:
+                            orig_page = context.new_page()
+                            new_page = orig_page
+                            new_page.goto(job_url, wait_until="domcontentloaded", timeout=25000)
+                            human_delay(1.5, 2.5)
+
+                            title_el = new_page.query_selector("h1")
+                            job_title = title_el.inner_text().strip() if title_el else "Unknown Role"
+                            print(f"Title: {job_title}")
+
+                            page_body_init = ""
                             try:
-                                time.sleep(2)
-                                final_u = new_page.url.lower()
-                                final_body = new_page.inner_text("body").lower()
-                                if "saveapply" in final_u or ("oops" in final_body and "incomplete" in final_body):
-                                    print("  [!] Post-chatbot error: Naukri still says incomplete information.")
-                                    success = False
+                                page_body_init = new_page.inner_text("body").lower()
                             except:
                                 pass
 
-                    if success:
-                        print("  ✅ Success! (Or completed as much as possible)")
-                        applied_jobs.append({"url": job_url, "title": job_title, "status": "Applied via AI"})
-                        applied_urls.add(job_url)
-                        save_json(APPLIED_JOBS_FILE, applied_jobs)
-                        applications_done += 1
+                            if "already applied" in page_body_init:
+                                print("  [Skipped] Already applied previously. Recording ID to avoid future duplicates.")
+                                applied_jobs.append({"id": job_id, "url": clean_url, "title": job_title, "status": "Already Applied"})
+                                if job_id:
+                                    applied_ids.add(job_id)
+                                applied_ids.add(clean_url)
+                                save_json(APPLIED_JOBS_FILE, applied_jobs)
+                                continue
+
+                            apply_btn = new_page.query_selector("button.apply-button, button:has-text('Apply'), a:has-text('Apply'), button[id*='apply']")
+                            if not apply_btn or not apply_btn.is_visible():
+                                print("  [Skipped] No active Apply button found (already applied or closed).")
+                                record_skipped(job_id, clean_url, job_title, "no_apply_button")
+                                continue
+
+                            btn_text = apply_btn.inner_text().strip().lower()
+                            btn_href = (apply_btn.get_attribute("href") or "").lower()
+
+                            if "applied" in btn_text:
+                                print("  [Skipped] Button shows Applied. Recording to prevent duplicates.")
+                                applied_jobs.append({"id": job_id, "url": clean_url, "title": job_title, "status": "Already Applied"})
+                                if job_id:
+                                    applied_ids.add(job_id)
+                                applied_ids.add(clean_url)
+                                save_json(APPLIED_JOBS_FILE, applied_jobs)
+                                continue
+
+                            if "company website" in btn_text or "company site" in btn_text or (btn_href and "naukri.com" not in btn_href and btn_href.startswith("http")):
+                                print(f"  [Skipped] External company site link ('{btn_text}').")
+                                record_skipped(job_id, clean_url, job_title, "external_company_site")
+                                continue
+
+                            if args.dry_run:
+                                print("  [Dry Run] Skipping actual Apply click.")
+                                continue
+
+                            print("  Found internal Apply button. Clicking...")
+                            pages_before = len(context.pages)
+                            apply_btn.click(force=True)
+                            human_delay(2.0, 3.0)
+
+                            if len(context.pages) > pages_before:
+                                new_tab = context.pages[-1]
+                                try:
+                                    new_tab.wait_for_load_state("domcontentloaded", timeout=4000)
+                                except:
+                                    pass
+                                new_tab_url = new_tab.url.lower()
+                                if "naukri.com" in new_tab_url:
+                                    print(f"  [→] Application opened in new Naukri tab: {new_tab_url}")
+                                    new_page = new_tab
+                                else:
+                                    print(f"  [Skipped] Redirected to external site ({new_tab_url}).")
+                                    record_skipped(job_id, clean_url, job_title, "external_redirect")
+                                    if not new_tab.is_closed():
+                                        new_tab.close()
+                                    continue
+
+                            current_url = new_page.url.lower()
+                            if "naukri.com" not in current_url:
+                                print(f"  [Skipped] Redirected to external site ({current_url}).")
+                                record_skipped(job_id, clean_url, job_title, "external_redirect")
+                                continue
+
+                            # Internal Naukri apply
+                            human_delay(1.5, 2.5)
+                            try:
+                                curr_u = new_page.url.lower()
+                                body_text = new_page.inner_text("body").lower()
+                            except:
+                                curr_u = ""
+                                body_text = ""
+
+                            if "saveapply" in curr_u or ("oops" in body_text and "incomplete" in body_text):
+                                print("  [!] Application failed: Naukri returned 'Oops! Incomplete information' error page.")
+                                success = False
+                            elif "successfully applied" in body_text or "applied successfully" in body_text:
+                                print("  [✓] Success! (Instant Apply)")
+                                success = True
+                            else:
+                                success = solve_naukri_chatbot(new_page, MCANDIDATE_PROFILE)
+                                if success:
+                                    try:
+                                        time.sleep(2)
+                                        final_u = new_page.url.lower()
+                                        final_body = new_page.inner_text("body").lower()
+                                        if "saveapply" in final_u or ("oops" in final_body and "incomplete" in final_body):
+                                            print("  [!] Post-chatbot error: Naukri still says incomplete information.")
+                                            success = False
+                                    except:
+                                        pass
+
+                            if success:
+                                print("  ✅ Success! Application submitted.")
+                                applied_jobs.append({"id": job_id, "url": clean_url, "title": job_title, "status": "Applied via AI"})
+                                if job_id:
+                                    applied_ids.add(job_id)
+                                applied_ids.add(clean_url)
+                                save_json(APPLIED_JOBS_FILE, applied_jobs)
+                                applications_done += 1
+                            else:
+                                print("  [!] Application incomplete or reached dead end.")
+                                failed_jobs.append({"id": job_id, "url": clean_url, "title": job_title, "reason": "Chatbot/form did not confirm submission"})
+                                save_json(FAILED_JOBS_FILE, failed_jobs)
+
+                            human_delay(1.0, 2.0)
+
+                        except Exception as e:
+                            error_msg = str(e)
+                            print(f"  Error processing job: {error_msg}")
+                            if "Target page, context or browser has been closed" in error_msg:
+                                print("\n[!] Browser was closed manually. Stopping the application loop.")
+                                return
+                            failed_jobs.append({"id": job_id, "url": clean_url, "reason": error_msg})
+                            save_json(FAILED_JOBS_FILE, failed_jobs)
+                        finally:
+                            for p_close in {new_page, orig_page}:
+                                if p_close and not p_close.is_closed():
+                                    try:
+                                        p_close.close()
+                                    except:
+                                        pass
+
+                    # Advance to next page via UI pagination
+                    next_btn = page.query_selector("a.fright, a.styles_btn-secondary__, span:has-text('Next'), a[rel='next'], button[class*='next'], a[class*='next'], a:has-text('Next'), a:has-text('>')")
+                    if next_btn and next_btn.is_visible():
+                        print("Advancing to Next Page on Naukri...")
+                        try:
+                            next_btn.scroll_into_view_if_needed()
+                            next_btn.click(force=True)
+                            page.wait_for_timeout(3500)
+                        except:
+                            page.evaluate("btn => btn.click()", next_btn)
+                            page.wait_for_timeout(3500)
                     else:
-                        print("  Application aborted by AI or reached dead end.")
+                        break
 
-                    if not new_page.is_closed():
-                        new_page.close()
-                    human_delay(1.0, 2.0)
+            if max_cycles == 0 and applications_done < target_applications:
+                print("\n[♾️ Infinite Mode] Completed all Naukri queries. Waiting 60s before re-scanning for fresh jobs...")
+                for sec in range(60, 0, -1):
+                    print(f"  Resuming in {sec}s...", end="\r")
+                    time.sleep(1)
 
-                except Exception as e:
-                    error_msg = str(e)
-                    print(f"  Error processing job: {error_msg}")
-                    if "Target page, context or browser has been closed" in error_msg:
-                        print("\n[!] Browser was closed manually. Stopping the application loop.")
-                        return
-                    failed_jobs.append({"url": job_url, "reason": error_msg})
-                    save_json(FAILED_JOBS_FILE, failed_jobs)
-                    try:
-                        new_page.close()
-                    except:
-                        pass
-
-            # Advance to next page via UI pagination
-            next_btn = page.query_selector("a.fright, a.styles_btn-secondary__, span:has-text('Next'), a[rel='next'], button[class*='next'], a[class*='next'], a:has-text('Next'), a:has-text('>')")
-            if next_btn:
-                print("Advancing to Next Page on Naukri...")
-                try:
-                    next_btn.scroll_into_view_if_needed()
-                    next_btn.click(force=True)
-                    page.wait_for_timeout(4000)
-                except:
-                    page.evaluate("btn => btn.click()", next_btn)
-                    page.wait_for_timeout(4000)
-            else:
-                page.mouse.wheel(0, 3000)
-                human_delay(2.0, 3.0)
-
-        print(f"\n[+] Finished. Applied to {applications_done} jobs.")
+        print(f"\n[+] Finished Naukri run. Applied to {applications_done} new jobs.")
 
         report_path = os.path.join(BASE_DIR, "naukri_final_report.md")
-        with open(report_path, "w") as f:
-            f.write(f"# Naukri Automated Application Report\n\n")
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write("# Naukri Automated Application Report\n\n")
             f.write(f"**Total Applications:** {applications_done}\n\n")
             f.write("### Successfully Applied:\n")
-            for job in applied_jobs[-applications_done:]:
-                f.write(f"- {job['title']} ([Link]({job['url']}))\n")
+            recent = applied_jobs[-applications_done:] if applications_done > 0 else []
+            if recent:
+                for job in recent:
+                    f.write(f"- {job['title']} ([Link]({job['url']}))\n")
+            else:
+                f.write("No new applications submitted during this run.\n")
 
         print(f"Report saved to: {report_path}")
 

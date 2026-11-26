@@ -3,20 +3,18 @@ import json
 import time
 from playwright.sync_api import Page
 from ai_provider import ask_ai, is_ai_available
+from qa_engine import answer_hr_question
 
 # Make sure this matches the path where the user stores their resume
 RESUME_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "resume.pdf")
 
 def solve_complex_form_with_ai(page: Page, profile: str, max_pages=5):
     """
-    Attempts to autonomously fill out multi-page ATS applications by scanning
-    for inputs, asking AI (Mistral/Gemini) for the answers based on the profile, and clicking Next/Submit.
+    Attempts to autonomously fill out multi-page ATS/Naukri applications by scanning
+    inputs, radios, checkboxes, and selects, using AI or QA Engine heuristics, and clicking Save/Next/Submit.
     """
     print("\n    [AI] Initiating Universal Form Filler...")
-    
-    if not is_ai_available():
-        print("    [!] Neither MISTRAL_API_KEY nor GEMINI_API_KEY is set. Cannot auto-fill complex forms.")
-        return False
+    ai_ready = is_ai_available()
 
     for page_num in range(max_pages):
         print(f"    [AI] Scanning page {page_num + 1}...")
@@ -72,8 +70,10 @@ def solve_complex_form_with_ai(page: Page, profile: str, max_pages=5):
                 })
                 
             if questions:
-                print(f"    [AI] Found {len(questions)} inputs. Consulting Gemini...")
-                prompt = f"""
+                answers = []
+                if ai_ready:
+                    print(f"    [AI] Found {len(questions)} inputs. Consulting AI...")
+                    prompt = f"""
 You are an AI assistant helping a candidate apply for a job.
 Candidate Profile:
 {profile}
@@ -90,63 +90,72 @@ Each object must have:
 - "index": the index of the field
 - "value": the text to type, OR for checkboxes/radios, a boolean true/false, OR for select options, the option text.
 """
-                try:
-                    res_text = ask_ai(prompt, system_prompt="You are an AI assistant helping a candidate fill job applications.")
-                    text = res_text.replace('```json', '').replace('```', '').strip()
-                    answers = json.loads(text)
-                    
-                    for ans in answers:
-                        idx = ans.get("index")
-                        val = ans.get("value")
-                        if idx is not None and idx < len(inputs):
-                            el = inputs[idx]
-                            q = questions[idx]
-                            
-                            try:
-                                if q["type"] in ["checkbox", "radio"]:
-                                    if val:
-                                        # Try clicking label first, then input directly
-                                        label = page.query_selector(f"label[for='{q['id']}']") if q['id'] else None
-                                        if label:
-                                            label.click(force=True)
+                    try:
+                        res_text = ask_ai(prompt, system_prompt="You are an AI assistant helping a candidate fill job applications.")
+                        if res_text and res_text.strip():
+                            text = res_text.replace('```json', '').replace('```', '').strip()
+                            answers = json.loads(text)
+                    except Exception as e:
+                        print(f"    [!] AI Generation Note: {e} (Using QA Engine heuristics)")
+
+                for ans in answers:
+                    idx = ans.get("index")
+                    val = ans.get("value")
+                    if idx is not None and idx < len(inputs):
+                        el = inputs[idx]
+                        q = questions[idx]
+                        try:
+                            if q["type"] in ["checkbox", "radio"]:
+                                if val:
+                                    label = page.query_selector(f"label[for='{q['id']}']") if q['id'] else None
+                                    if label:
+                                        label.click(force=True)
+                                    else:
+                                        parent_label = el.evaluate_handle("el => el.closest('label')")
+                                        if parent_label:
+                                            parent_label.as_element().click(force=True)
                                         else:
-                                            parent_label = el.evaluate_handle("el => el.closest('label')")
-                                            if parent_label:
-                                                parent_label.click(force=True)
-                                            else:
-                                                el.click(force=True)
-                                elif q["tag"] == "select":
-                                    el.select_option(label=str(val))
-                                else:
-                                    el.fill(str(val))
-                            except Exception as e:
-                                print(f"    [!] Error filling field {q['label']}: {e}")
-                except Exception as e:
-                    print(f"    [!] AI Generation Error: {e}")
-                    
-                # Fallback pass: ensure any remaining empty text inputs are filled
+                                            el.click(force=True)
+                            elif q["tag"] == "select":
+                                el.select_option(label=str(val))
+                            else:
+                                el.fill(str(val))
+                        except Exception as e:
+                            print(f"    [!] Error filling field {q['label']}: {e}")
+
+                # QA Engine deterministic fallback pass for any remaining empty inputs, selects, radios, or checkboxes
                 for idx, el in enumerate(inputs):
                     try:
+                        if not el.is_visible() or el.is_disabled():
+                            continue
                         q = questions[idx]
-                        if q["tag"] in ["input", "textarea"] and q["type"] not in ["checkbox", "radio", "hidden", "file"]:
-                            if not el.input_value():
-                                default_val = "Immediate joiner / 0-1 years relevant experience."
-                                if "salary" in q["label"].lower() or "ctc" in q["label"].lower():
-                                    default_val = "As per industry standard"
-                                elif "notice" in q["label"].lower():
-                                    default_val = "Immediate"
-                                elif "city" in q["label"].lower() or "location" in q["label"].lower():
-                                    default_val = "Flexible / Open to relocation"
-                                el.fill(default_val)
+                        lbl = q["label"] or "Answer"
+                        if q["tag"] in ["input", "textarea"] and q["type"] not in ["checkbox", "radio", "hidden", "file", "submit", "button"]:
+                            if not el.input_value().strip():
+                                ans_val = answer_hr_question(lbl) or "0"
+                                el.fill(str(ans_val)[:200])
+                        elif q["tag"] == "select":
+                            cur = el.evaluate("s => s.options[s.selectedIndex]?.text || ''").strip().lower()
+                            if not cur or cur in ["select", "choose", "--", "select an option"]:
+                                opts = el.evaluate("s => Array.from(s.options).map(o => ({t: o.text.trim(), v: o.value})).filter(o => o.t && !['select','choose','--',''].includes(o.t.toLowerCase()))")
+                                if opts:
+                                    idx_str = answer_hr_question(lbl, options=[o["t"] for o in opts])
+                                    opt_i = int(idx_str) if idx_str.isdigit() and 0 <= int(idx_str) < len(opts) else 0
+                                    el.select_option(value=opts[opt_i]["v"]) if opts[opt_i]["v"] else el.select_option(label=opts[opt_i]["t"])
+                        elif q["type"] == "checkbox" and not el.is_checked():
+                            if any(w in lbl.lower() for w in ["agree", "terms", "consent", "confirm", "certify", "yes"]):
+                                el.click(force=True)
                     except:
                         pass
         
-        # Look for a Next or Submit button
+        # Look for a Save, Next, or Submit button
         submit_btn = None
         selectors = [
-            "button:has-text('Submit')", "button:has-text('Apply')", 
-            "button:has-text('Next')", "button:has-text('Continue')",
-            "input[type='submit']", "a:has-text('Submit Application')"
+            "button:has-text('Save & Apply')", "button:has-text('Save and Apply')",
+            "button:has-text('Submit')", "button:has-text('Save')",
+            "button:has-text('Apply')", "button:has-text('Next')",
+            "button:has-text('Continue')", "input[type='submit']",
+            "a:has-text('Submit Application')"
         ]
         
         for sel in selectors:
