@@ -5,11 +5,27 @@ import sys
 import random
 import re
 import argparse
+import subprocess
+from datetime import datetime
 from playwright.sync_api import sync_playwright
 from universal_form_filler import solve_complex_form_with_ai
 from ai_provider import ask_ai, is_ai_available
 from profile_manager import get_candidate_profile_prompt
 from qa_engine import answer_hr_question
+
+def is_naukri_quota_expired(text: str) -> bool:
+    """Detect Naukri daily quota limit messages."""
+    t = (text or "").lower()
+    return any(phrase in t for phrase in [
+        "daily quota has been expired",
+        "quota has been expired",
+        "daily quota",
+        "daily apply limit",
+        "daily application limit",
+        "maximum applications for today",
+        "limit reached for today",
+        "exceeded the daily limit"
+    ])
 
 DRAWER_SELECTORS = [
     "div.chatbot_DrawerContainer",
@@ -146,6 +162,9 @@ def solve_naukri_chatbot(page, profile):
     except:
         pass
 
+    if is_naukri_quota_expired(page_text):
+        print("  [!] Naukri daily quota expired!")
+        return "QUOTA_EXPIRED"
     if "saveapply" in page.url.lower() or ("oops" in page_text and "incomplete" in page_text):
         print("  [!] Naukri error: application rejected due to incomplete information.")
         return False
@@ -186,6 +205,9 @@ def solve_naukri_chatbot(page, profile):
         try:
             curr_url = page.url.lower()
             body_lower = page.inner_text("body").lower()
+            if is_naukri_quota_expired(body_lower):
+                print("  [!] Naukri daily quota expired!")
+                return "QUOTA_EXPIRED"
             if "saveapply" in curr_url or ("oops" in body_lower and "incomplete" in body_lower):
                 print("  [!] Naukri error page: Application incomplete.")
                 return False
@@ -877,6 +899,9 @@ def solve_naukri_chatbot(page, profile):
                 try:
                     final_url = page.url.lower()
                     final_body = page.inner_text("body").lower()
+                    if is_naukri_quota_expired(final_body):
+                        print("  [!] Naukri daily quota expired!")
+                        return "QUOTA_EXPIRED"
                     if "saveapply" in final_url or ("oops" in final_body and "incomplete" in final_body):
                         print("  [!] Naukri returned incomplete information error page.")
                         return False
@@ -904,6 +929,9 @@ def solve_naukri_chatbot(page, profile):
                 try:
                     final_url = page.url.lower()
                     final_body = page.inner_text("body").lower()
+                    if is_naukri_quota_expired(final_body):
+                        print("  [!] Naukri daily quota expired!")
+                        return "QUOTA_EXPIRED"
                     if "saveapply" in final_url or ("oops" in final_body and "incomplete" in final_body):
                         print("  [!] Naukri returned incomplete information error page.")
                         return False
@@ -1057,8 +1085,9 @@ def run_naukri():
         visited_ids = set()
         cycle = 0
         first_nav = True
+        quota_expired = False
 
-        while applications_done < target_applications:
+        while applications_done < target_applications and not quota_expired:
             cycle += 1
             if max_cycles > 0 and cycle > max_cycles:
                 print(f"\n[✓] Completed {max_cycles} full cycle(s) on Naukri.")
@@ -1067,7 +1096,7 @@ def run_naukri():
             print(f"\n{'='*65}\n  🟢 NAUKRI CYCLE {cycle} (0-2 Yrs | Last 7 Days | All India)\n{'='*65}")
 
             for q_idx, search_url in enumerate(NAUKRI_SEARCH_QUERIES):
-                if applications_done >= target_applications:
+                if applications_done >= target_applications or quota_expired:
                     break
 
                 print(f"\n[+] Query {q_idx+1}/{len(NAUKRI_SEARCH_QUERIES)}: {search_url}")
@@ -1160,7 +1189,7 @@ def run_naukri():
                     empty_scroll_count = 0
 
                     for job_url, clean_url, job_id in job_links:
-                        if applications_done >= target_applications:
+                        if applications_done >= target_applications or quota_expired:
                             break
 
                         if job_id:
@@ -1259,19 +1288,32 @@ def run_naukri():
                                 curr_u = ""
                                 body_text = ""
 
-                            if "saveapply" in curr_u or ("oops" in body_text and "incomplete" in body_text):
+                            if is_naukri_quota_expired(body_text):
+                                print("\n[!] Naukri daily quota has expired! Stopping Naukri and switching to another platform...")
+                                quota_expired = True
+                                break
+                            elif "saveapply" in curr_u or ("oops" in body_text and "incomplete" in body_text):
                                 print("  [!] Application failed: Naukri returned 'Oops! Incomplete information' error page.")
                                 success = False
                             elif "successfully applied" in body_text or "applied successfully" in body_text:
                                 print("  [✓] Success! (Instant Apply)")
                                 success = True
                             else:
-                                success = solve_naukri_chatbot(new_page, MCANDIDATE_PROFILE)
+                                res_chat = solve_naukri_chatbot(new_page, MCANDIDATE_PROFILE)
+                                if res_chat == "QUOTA_EXPIRED":
+                                    print("\n[!] Naukri daily quota has expired! Stopping Naukri and switching to another platform...")
+                                    quota_expired = True
+                                    break
+                                success = bool(res_chat)
                                 if success:
                                     try:
                                         time.sleep(2)
                                         final_u = new_page.url.lower()
                                         final_body = new_page.inner_text("body").lower()
+                                        if is_naukri_quota_expired(final_body):
+                                            print("\n[!] Naukri daily quota has expired! Stopping Naukri and switching to another platform...")
+                                            quota_expired = True
+                                            break
                                         if "saveapply" in final_u or ("oops" in final_body and "incomplete" in final_body):
                                             print("  [!] Post-chatbot error: Naukri still says incomplete information.")
                                             success = False
@@ -1323,7 +1365,7 @@ def run_naukri():
                     else:
                         break
 
-            if max_cycles == 0 and applications_done < target_applications:
+            if max_cycles == 0 and applications_done < target_applications and not quota_expired:
                 print("\n[♾️ Infinite Mode] Completed all Naukri queries. Waiting 60s before re-scanning for fresh jobs...")
                 for sec in range(60, 0, -1):
                     print(f"  Resuming in {sec}s...", end="\r")
@@ -1344,6 +1386,28 @@ def run_naukri():
                 f.write("No new applications submitted during this run.\n")
 
         print(f"Report saved to: {report_path}")
+
+    if quota_expired:
+        quota_file = os.path.join(BASE_DIR, "quota_state.json")
+        state = {}
+        if os.path.exists(quota_file):
+            try:
+                with open(quota_file, "r", encoding="utf-8") as qf:
+                    state = json.load(qf)
+            except:
+                state = {}
+        state["naukri_exhausted_date"] = datetime.now().strftime("%Y-%m-%d")
+        save_json(quota_file, state)
+
+        if max_cycles > 0:
+            # Managed by unstoppable_runner.py -> exit code 2 signals quota exhaustion & immediate switch
+            sys.exit(2)
+        else:
+            # Launched standalone -> automatically switch to LinkedIn -> Indeed -> Hirist!
+            runner_path = os.path.join(BASE_DIR, "unstoppable_runner.py")
+            if os.path.exists(runner_path):
+                print("\n[🚀] Switching immediately to LinkedIn -> Indeed -> Hirist...")
+                subprocess.run([sys.executable, runner_path, "--start-from", "linkedin"], cwd=BASE_DIR)
 
 if __name__ == "__main__":
     run_naukri()
