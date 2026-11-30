@@ -1067,8 +1067,13 @@ def run_linkedin():
 
                                 if len(context.pages) > pages_before:
                                     print("  [Skipped] External company site redirect detected.")
-                                    record_skipped(card_id, clean_url, job_title, "external_redirect")
                                     ext_page = context.pages[-1]
+                                    try:
+                                        from company_careers_assistant import enqueue_external_career_url
+                                        enqueue_external_career_url(ext_page.url, job_title, "LinkedIn", card_id)
+                                    except Exception:
+                                        pass
+                                    record_skipped(card_id, clean_url, job_title, "external_redirect")
                                     if not ext_page.is_closed():
                                         ext_page.close()
                                     continue
@@ -1076,6 +1081,11 @@ def run_linkedin():
                                 current_url = page.url.lower()
                                 if "linkedin.com" not in current_url:
                                     print(f"  [Skipped] Navigated away from LinkedIn ({current_url}). Going back...")
+                                    try:
+                                        from company_careers_assistant import enqueue_external_career_url
+                                        enqueue_external_career_url(page.url, job_title, "LinkedIn", card_id)
+                                    except Exception:
+                                        pass
                                     record_skipped(card_id, clean_url, job_title, "external_redirect")
                                     page.go_back()
                                     time.sleep(2)

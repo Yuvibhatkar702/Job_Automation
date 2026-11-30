@@ -1126,6 +1126,11 @@ def run_indeed():
                                         pass
                             else:
                                 print(f"  [Skipped] Opened external site ({apply_url}). Closing tab.")
+                                try:
+                                    from company_careers_assistant import enqueue_external_career_url
+                                    enqueue_external_career_url(apply_url, job["title"], "Indeed", job["key"])
+                                except Exception:
+                                    pass
                                 record_skipped(job["key"], job["title"], "external_redirect")
                                 if not apply_page.is_closed():
                                     try:

@@ -8,12 +8,20 @@ from qa_engine import load_qa_memory
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+ALL_SCRIPTS = [
+    ("Naukri", "naukri_assistant.py"),
+    ("LinkedIn", "linkedin_assistant.py"),
+    ("Indeed", "indeed_assistant.py"),
+    ("Internshala", "internshala_assistant.py"),
+    ("Company Careers", "company_careers_assistant.py"),
+]
+
 def clear_screen():
     os.system('cls' if os.name == 'nt' else 'clear')
 
 def print_banner():
     print("=" * 65)
-    print("      🚀 AUTONOMOUS ZERO-INTERACTION JOB APPLICATION SUITE 🚀")
+    print("      🚀 AUTONOMOUS 5-PLATFORM ZERO-INTERACTION JOB SUITE 🚀")
     print("=" * 65)
 
     ai_status = "✅ AI + QA Engine Active" if is_ai_available() else "🧠 QA Engine Memory & Heuristics Active"
@@ -80,43 +88,37 @@ def main_menu():
         print("""
  Select an option:
 
- [1] 🟢 Run Naukri Assistant (Zero-Wait Auto Apply + Chatbot Solver)
- [2] 💼 Run LinkedIn Assistant (Zero-Wait Easy Apply Solver)
- [3] 🔍 Run Indeed Assistant (Zero-Wait Easily Apply Solver)
- [4] 🌐 Run Hirist Assistant (Zero-Wait Auto Apply)
- [5] 🔄 Run All 4 Platforms Once Sequentially (1 Cycle Each)
- [6] ♾️ Run Infinite Multi-Platform Rotation (Auto-Switch, Zero Duplicates)
- [7] 📄 View Candidate Profile
- [8] 🧠 View Cached QA Memory
- [9] ❌ Exit
-""")
-        choice = input("Enter choice [1-9]: ").strip()
+  [1] 🟢 Naukri
+  [2] 💼 LinkedIn
+  [3] 🔍 Indeed
+  [4] 🎓 Internshala
+  [5] 🏢 Company Career Pages (Dynamic ATS + Direct Sites)
 
-        if choice == "1":
-            run_script("naukri_assistant.py")
+  [6] 🔄 Run All 5 Platforms Once Sequentially (1 Cycle Each)
+  [7] ♾️ Run Infinite Rotation (Naukri -> LinkedIn -> Indeed -> Internshala -> Company Careers)
+  [8] 📄 View Candidate Profile
+  [9] 🧠 View Cached QA Memory
+  [0] ❌ Exit
+""")
+        choice = input("Enter choice [0-9]: ").strip()
+
+        if choice.isdigit() and 1 <= int(choice) <= 5:
+            _, script = ALL_SCRIPTS[int(choice) - 1]
+            run_script(script)
             input("\nApplication run finished. Press ENTER to return to menu...")
-        elif choice == "2":
-            run_script("linkedin_assistant.py")
-            input("\nApplication run finished. Press ENTER to return to menu...")
-        elif choice == "3":
-            run_script("indeed_assistant.py")
-            input("\nApplication run finished. Press ENTER to return to menu...")
-        elif choice == "4":
-            run_script("hirist_assistant.py")
-            input("\nApplication run finished. Press ENTER to return to menu...")
-        elif choice == "5":
-            print("\n[+] Running 1 cycle on all 4 platforms sequentially...")
-            for script in ["naukri_assistant.py", "linkedin_assistant.py", "indeed_assistant.py", "hirist_assistant.py"]:
+        elif choice == "6":
+            print("\n[+] Running 1 cycle across Naukri, LinkedIn, Indeed, Internshala, and Company Career Pages...")
+            for _, script in ALL_SCRIPTS:
                 run_script(script, ["--max-cycles", "1"])
             input("\nFull Suite cycle finished. Press ENTER to return to menu...")
-        elif choice == "6":
+        elif choice == "7":
             run_script("unstoppable_runner.py")
             input("\nInfinite runner stopped. Press ENTER to return to menu...")
-        elif choice == "7":
-            view_profile_summary()
         elif choice == "8":
-            view_qa_memory_summary()
+            view_profile_summary()
         elif choice == "9":
+            view_qa_memory_summary()
+        elif choice == "0":
             print("\nExiting. Good luck with your job search! 🚀")
             break
         else:

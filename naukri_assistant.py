@@ -1244,6 +1244,12 @@ def run_naukri():
 
                             if "company website" in btn_text or "company site" in btn_text or (btn_href and "naukri.com" not in btn_href and btn_href.startswith("http")):
                                 print(f"  [Skipped] External company site link ('{btn_text}').")
+                                if btn_href and "naukri.com" not in btn_href.lower() and btn_href.startswith("http"):
+                                    try:
+                                        from company_careers_assistant import enqueue_external_career_url
+                                        enqueue_external_career_url(btn_href, job_title, "Naukri", job_id)
+                                    except Exception:
+                                        pass
                                 record_skipped(job_id, clean_url, job_title, "external_company_site")
                                 continue
 
@@ -1268,6 +1274,11 @@ def run_naukri():
                                     new_page = new_tab
                                 else:
                                     print(f"  [Skipped] Redirected to external site ({new_tab_url}).")
+                                    try:
+                                        from company_careers_assistant import enqueue_external_career_url
+                                        enqueue_external_career_url(new_tab.url, job_title, "Naukri", job_id)
+                                    except Exception:
+                                        pass
                                     record_skipped(job_id, clean_url, job_title, "external_redirect")
                                     if not new_tab.is_closed():
                                         new_tab.close()
@@ -1276,6 +1287,11 @@ def run_naukri():
                             current_url = new_page.url.lower()
                             if "naukri.com" not in current_url:
                                 print(f"  [Skipped] Redirected to external site ({current_url}).")
+                                try:
+                                    from company_careers_assistant import enqueue_external_career_url
+                                    enqueue_external_career_url(new_page.url, job_title, "Naukri", job_id)
+                                except Exception:
+                                    pass
                                 record_skipped(job_id, clean_url, job_title, "external_redirect")
                                 continue
 
@@ -1403,10 +1419,10 @@ def run_naukri():
             # Managed by unstoppable_runner.py -> exit code 2 signals quota exhaustion & immediate switch
             sys.exit(2)
         else:
-            # Launched standalone -> automatically switch to LinkedIn -> Indeed -> Hirist!
+            # Launched standalone -> automatically switch to LinkedIn -> Indeed -> Internshala -> Company Careers!
             runner_path = os.path.join(BASE_DIR, "unstoppable_runner.py")
             if os.path.exists(runner_path):
-                print("\n[🚀] Switching immediately to LinkedIn -> Indeed -> Hirist...")
+                print("\n[🚀] Switching immediately to LinkedIn -> Indeed -> Internshala -> Company Careers...")
                 subprocess.run([sys.executable, runner_path, "--start-from", "linkedin"], cwd=BASE_DIR)
 
 if __name__ == "__main__":
