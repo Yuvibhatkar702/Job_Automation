@@ -1,8 +1,9 @@
 # LinkedIn Zero-Interaction Automated Application Report
 
-**Total Applications:** 3
+**Total Applications:** 4
 
 ### Successfully Applied:
-- Application Developer ([Link](https://www.linkedin.com/jobs/view/4493836065/))
-- Software Engineer ([Link](https://www.linkedin.com/jobs/view/4493822888/))
-- Full Stack SDE ([Link](https://www.linkedin.com/jobs/view/4495372442/))
+- Javascript Developer ([Link](https://www.linkedin.com/jobs/view/4495187375/))
+- Software Engineer, New Grad (Remote) ([Link](https://www.linkedin.com/jobs/view/4498132680/))
+- ReactJS Developers ([Link](https://www.linkedin.com/jobs/view/4495787301/))
+- Software Engineer ([Link](https://www.linkedin.com/jobs/view/4498868190/))
